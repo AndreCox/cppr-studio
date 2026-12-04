@@ -313,8 +313,22 @@ impl SectionSolver {
         gravity_world: &Vector3<f64>,
     ) -> SectionEvaluation {
         let nodes = self.forward_pass(base_pose, q);
+        self.evaluate_from_nodes(nodes, q, t_plus_n, tip_wrench_world, gravity_world)
+    }
+
+    /// Evaluates the statics and Ritz projection from precomputed forward-pass
+    /// nodes. Allows callers (such as [`super::chain::ChainSolver`]) to inspect
+    /// the solved tip pose before transforming a tip wrench to `leader_tip`.
+    pub fn evaluate_from_nodes(
+        &self,
+        nodes: Vec<NodeState>,
+        q: &[f64],
+        t_plus_n: f64,
+        tip_wrench_world: &Vector6<f64>,
+        gravity_world: &Vector3<f64>,
+    ) -> SectionEvaluation {
         let (lambda1, lambdak) =
-            self.stress_pass(&nodes, t_plus_n, tip_wrench_world, gravity_world);
+            self.stress_pass(&nodes, q, t_plus_n, tip_wrench_world, gravity_world);
         let (q_int, q_ext) = self.project_pair(&nodes, &lambda1, &lambdak);
         let residual: Vec<f64> = q_int
             .iter()
@@ -362,7 +376,8 @@ impl SectionSolver {
             let xi0 = self.leader_twist_sample(&self.leader_samples[2 * index], q);
             let xi_mid = self.leader_twist_sample(&self.leader_samples[2 * index + 1], q);
             let xi1 = self.leader_twist_sample(&self.leader_samples[2 * index + 2], q);
-            let integrated = (xi0 + 4.0 * xi_mid + xi1) * (step / 6.0);
+            let integrated = (xi0 + 4.0 * xi_mid + xi1) * (step / 6.0)
+                + ad_mul(&xi0, &xi1) * (step * step / 12.0);
             nodes[index + 1].g1 = nodes[index].g1.compose(&Pose::exp(&integrated, 1.0));
         }
 
@@ -410,7 +425,8 @@ impl SectionSolver {
             let eta1 = h1 * xi1;
             let eta2 = h2 * xi2;
             let eta3 = h3 * xi3;
-            let integrated = (eta0 + 2.0 * eta1 + 2.0 * eta2 + eta3) * (ds / 6.0);
+            let integrated = (eta0 + 2.0 * eta1 + 2.0 * eta2 + eta3) * (ds / 6.0)
+                + ad_mul(&eta0, &eta3) * (ds * ds / 12.0);
             nodes[index].xk = xk_new;
             nodes[index].gk = nodes[index + 1].gk.compose(&Pose::exp(&integrated, 1.0));
         }
@@ -421,8 +437,7 @@ impl SectionSolver {
             let sample = &self.leader_samples[2 * index];
             let xk = node.xk;
             let (h, xik) = self.follower_rhs_sample(sample, xk, q);
-            let theta = self.torsion_angle_sample(sample, q);
-            let (dtheta, _) = self.torsion_value_sample(sample, q);
+            let (theta, dtheta_ds) = self.torsion_value_sample(sample, q);
             let cs = self.tubes.follower.section_at(xk);
             let dk = cs.centroid_offset_m * self.settings.centroid_scale;
             let dk_prime =
@@ -441,7 +456,7 @@ impl SectionSolver {
             node.xik = xik;
             node.h = h;
             node.theta = theta;
-            node.dtheta_ds = dtheta;
+            node.dtheta_ds = dtheta_ds;
             node.dk = dk;
             node.dk_prime = dk_prime;
             node.csk = cs;
@@ -524,8 +539,7 @@ impl SectionSolver {
         let dk = cs.centroid_offset_m * self.settings.centroid_scale;
         let dk_prime =
             self.tubes.follower.centroid_offset_derivative(xk) * self.settings.centroid_scale;
-        let theta = self.torsion_angle_sample(sample, q);
-        let (_, dtheta_ds) = self.torsion_value_sample(sample, q);
+        let (theta, dtheta_ds) = self.torsion_value_sample(sample, q);
         let (sk, ck) = theta.sin_cos();
 
         let mut h = -(1.0 + d1 * xi1[2] + dk * (ck * xi1[2] + sk * xi1[1]));
@@ -533,12 +547,11 @@ impl SectionSolver {
             h = -1e-6;
         }
 
-        let dtheta_relabeled = dtheta_ds / h;
         let nu = Vector6::new(-1.0, 0.0, 0.0, 0.0, 0.0, -dk);
         let mu = Vector6::new(0.0, 0.0, 0.0, 0.0, ck * d1_prime - dk_prime, -sk * d1_prime);
         let rel = relative_pose_from_sin_cos(sk, ck, d1, dk);
         let eta = rel.inverse().adjoint() * xi1;
-        let xi_k = (eta + nu * dtheta_relabeled + mu) / h;
+        let xi_k = (eta + nu * dtheta_ds + mu) / h;
         (h, xi_k)
     }
 
@@ -546,6 +559,7 @@ impl SectionSolver {
     fn stress_pass(
         &self,
         nodes: &[NodeState],
+        q: &[f64],
         t_plus_n: f64,
         tip_wrench_world: &Vector6<f64>,
         gravity_world: &Vector3<f64>,
@@ -557,13 +571,49 @@ impl SectionSolver {
         // Follower: baseplate opening -> distal tip.
         lambdak[0] = Vector6::new(0.0, 0.0, 0.0, t_plus_n, 0.0, 0.0);
         for index in 0..count - 1 {
-            let step = self.s_nodes[index + 1] - self.s_nodes[index];
-            let f = |s: f64, lambda: &Vector6<f64>| {
-                let (h, xik, orientation, mass) = self.follower_stage(s, nodes);
-                h * ad_transpose_mul(&xik, lambda)
-                    - h * body_gravity_wrench(&orientation, mass, gravity_world)
-            };
-            lambdak[index + 1] = rk4_step(&f, self.s_nodes[index], lambdak[index], step);
+            let low = &nodes[index];
+            let high = &nodes[index + 1];
+            let step = high.s - low.s;
+            let half_step = 0.5 * step;
+
+            // Cubic Hermite midpoint for follower label `xk`, exact midpoint
+            // twist evaluation, and 4th-order SE(3) midpoint pose for gravity.
+            let xk_mid = 0.5 * (low.xk + high.xk) + (step / 8.0) * (low.h - high.h);
+            let (h_mid, xik_mid) =
+                self.follower_rhs_sample(&self.leader_samples[2 * index + 1], xk_mid, q);
+            let eta_low = low.h * low.xik;
+            let eta_mid = h_mid * xik_mid;
+            let eta_high = high.h * high.xik;
+            let omega_mid = (5.0 * eta_low + 8.0 * eta_mid - eta_high) * (step / 24.0)
+                + ad_mul(&eta_low, &eta_mid) * (half_step * half_step / 12.0);
+            let gk_mid = low.gk.compose(&Pose::exp(&omega_mid, 1.0));
+
+            let grav_low = low.h
+                * body_gravity_wrench(
+                    &low.gk,
+                    self.tubes.follower.mass_per_length(low.xk),
+                    gravity_world,
+                );
+            let grav_mid = h_mid
+                * body_gravity_wrench(
+                    &gk_mid,
+                    self.tubes.follower.mass_per_length(xk_mid),
+                    gravity_world,
+                );
+            let grav_high = high.h
+                * body_gravity_wrench(
+                    &high.gk,
+                    self.tubes.follower.mass_per_length(high.xk),
+                    gravity_world,
+                );
+
+            lambdak[index + 1] = rk4_stress_step(
+                lambdak[index],
+                step,
+                (&eta_low, &grav_low),
+                (&eta_mid, &grav_mid),
+                (&eta_high, &grav_high),
+            );
         }
 
         // Transfer follower tip wrench to the leader tip, add the external load.
@@ -583,70 +633,44 @@ impl SectionSolver {
 
         // Leader: distal tip -> base.
         for index in (0..count - 1).rev() {
-            let step = self.s_nodes[index] - self.s_nodes[index + 1];
-            let f = |s: f64, lambda: &Vector6<f64>| {
-                let xi1 = self.leader_field_at(s, nodes, |node| node.xi1);
-                let orientation = self.leader_pose_at(s, nodes);
-                let mass = self.tubes.leader.mass_per_length(s);
-                ad_transpose_mul(&xi1, lambda)
-                    - body_gravity_wrench(&orientation, mass, gravity_world)
-            };
-            lambda1[index] = rk4_step(&f, self.s_nodes[index + 1], lambda1[index + 1], step);
+            let low = &nodes[index];
+            let high = &nodes[index + 1];
+            let step = low.s - high.s; // negative
+            let span = high.s - low.s;
+            let half_span = 0.5 * span;
+            let s_mid = 0.5 * (low.s + high.s);
+
+            let xi_mid = self.leader_twist_sample(&self.leader_samples[2 * index + 1], q);
+            let omega_mid = (5.0 * low.xi1 + 8.0 * xi_mid - high.xi1) * (span / 24.0)
+                + ad_mul(&low.xi1, &xi_mid) * (half_span * half_span / 12.0);
+            let g1_mid = low.g1.compose(&Pose::exp(&omega_mid, 1.0));
+
+            let grav_high = body_gravity_wrench(
+                &high.g1,
+                self.tubes.leader.mass_per_length(high.s),
+                gravity_world,
+            );
+            let grav_mid = body_gravity_wrench(
+                &g1_mid,
+                self.tubes.leader.mass_per_length(s_mid),
+                gravity_world,
+            );
+            let grav_low = body_gravity_wrench(
+                &low.g1,
+                self.tubes.leader.mass_per_length(low.s),
+                gravity_world,
+            );
+
+            lambda1[index] = rk4_stress_step(
+                lambda1[index + 1],
+                step,
+                (&high.xi1, &grav_high),
+                (&xi_mid, &grav_mid),
+                (&low.xi1, &grav_low),
+            );
         }
 
         (lambda1, lambdak)
-    }
-
-    fn follower_stage(&self, s: f64, nodes: &[NodeState]) -> (f64, Vector6<f64>, Pose, f64) {
-        let (index, fraction) = self.interval(s);
-        let low = &nodes[index];
-        let high = &nodes[index + 1];
-        let h = lerp(low.h, high.h, fraction);
-        let xik = lerp_vector6(&low.xik, &high.xik, fraction);
-        let xk = lerp(low.xk, high.xk, fraction);
-        let orientation = if fraction < 0.5 { low.gk } else { high.gk };
-        (h, xik, orientation, self.tubes.follower.mass_per_length(xk))
-    }
-
-    fn leader_field_at(
-        &self,
-        s: f64,
-        nodes: &[NodeState],
-        select: impl Fn(&NodeState) -> Vector6<f64>,
-    ) -> Vector6<f64> {
-        let (index, fraction) = self.interval(s);
-        lerp_vector6(&select(&nodes[index]), &select(&nodes[index + 1]), fraction)
-    }
-
-    fn leader_pose_at(&self, s: f64, nodes: &[NodeState]) -> Pose {
-        let (index, fraction) = self.interval(s);
-        if fraction < 0.5 {
-            nodes[index].g1
-        } else {
-            nodes[index + 1].g1
-        }
-    }
-
-    fn interval(&self, s: f64) -> (usize, f64) {
-        let last = self.s_nodes.len() - 1;
-        if s <= self.s_nodes[0] {
-            return (0, 0.0);
-        }
-        if s >= self.s_nodes[last] {
-            return (last - 1, 1.0);
-        }
-        let index = self
-            .s_nodes
-            .partition_point(|sample| *sample <= s)
-            .saturating_sub(1)
-            .min(last - 1);
-        let span = self.s_nodes[index + 1] - self.s_nodes[index];
-        let fraction = if span.abs() < EPS {
-            0.0
-        } else {
-            (s - self.s_nodes[index]) / span
-        };
-        (index, fraction.clamp(0.0, 1.0))
     }
 
     /// Projects the internal and external stress fields onto the Ritz basis,
@@ -989,15 +1013,21 @@ fn body_gravity_wrench(
     )
 }
 
-fn rk4_step<F>(f: &F, s: f64, value: Vector6<f64>, step: f64) -> Vector6<f64>
-where
-    F: Fn(f64, &Vector6<f64>) -> Vector6<f64>,
-{
-    let k1 = f(s, &value);
-    let k2 = f(s + 0.5 * step, &(value + 0.5 * step * k1));
-    let k3 = f(s + 0.5 * step, &(value + 0.5 * step * k2));
-    let k4 = f(s + step, &(value + step * k3));
-    value + step / 6.0 * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
+fn rk4_stress_step(
+    value: Vector6<f64>,
+    step: f64,
+    start: (&Vector6<f64>, &Vector6<f64>),
+    mid: (&Vector6<f64>, &Vector6<f64>),
+    end: (&Vector6<f64>, &Vector6<f64>),
+) -> Vector6<f64> {
+    let rhs = |(xi, gravity): (&Vector6<f64>, &Vector6<f64>), lambda: &Vector6<f64>| {
+        ad_transpose_mul(xi, lambda) - *gravity
+    };
+    let k1 = rhs(start, &value);
+    let k2 = rhs(mid, &(value + 0.5 * step * k1));
+    let k3 = rhs(mid, &(value + 0.5 * step * k2));
+    let k4 = rhs(end, &(value + step * k3));
+    value + (step / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 }
 
 fn simpson_weights(count: usize, length: f64) -> Vec<f64> {
@@ -1024,14 +1054,6 @@ fn simpson_weights(count: usize, length: f64) -> Vec<f64> {
         };
     }
     weights
-}
-
-fn lerp(a: f64, b: f64, fraction: f64) -> f64 {
-    a + (b - a) * fraction
-}
-
-fn lerp_vector6(a: &Vector6<f64>, b: &Vector6<f64>, fraction: f64) -> Vector6<f64> {
-    a + (b - a) * fraction
 }
 
 /// Small helper used by tests and visualisation to inspect a body angular
@@ -1231,5 +1253,105 @@ mod tests {
             assert!(node.gk.translation.norm().is_finite());
             assert!(node.xik.norm().is_finite());
         }
+    }
+
+    #[test]
+    fn forward_pass_stores_torsion_derivative_in_dtheta_ds() {
+        let solver = solver(false, 3);
+        let mut q = solver.zero_coefficients();
+        let torsion = solver.torsion_slice();
+        // First adapted torsion mode is P_1(x) - 1 = (2s/L - 1) - 1, whose
+        // derivative with respect to s is constant: 2 / L.
+        q[torsion.start] = 0.5;
+        let nodes = solver.forward_pass(&Pose::identity(), &q);
+        let expected_dtheta_ds = 2.0 / solver.length_m() * 0.5;
+        for (index, node) in nodes.iter().enumerate() {
+            let (expected_theta, expected_deriv) =
+                solver.torsion_value_sample(&solver.leader_samples[2 * index], &q);
+            assert!((node.theta - expected_theta).abs() < 1e-12);
+            assert!((node.dtheta_ds - expected_deriv).abs() < 1e-12);
+            assert!((node.dtheta_ds - expected_dtheta_ds).abs() < 1e-12);
+        }
+        // At the base (s = 0), theta = -1.0 while dtheta_ds = +1 / L != theta.
+        assert!((nodes[0].theta - nodes[0].dtheta_ds).abs() > 1.0);
+    }
+
+    #[test]
+    fn follower_torsion_twist_has_no_extra_inv_h_factor() {
+        let solver = solver(false, 3);
+        let mut q = solver.zero_coefficients();
+        // Combine large in-plane curvature (so |h| != 1) with follower torsion.
+        q[2 * solver.basis.curvature_modes] = 40.0;
+        let torsion = solver.torsion_slice();
+        q[torsion.start] = 0.3;
+
+        let mid = solver.s_nodes.len() / 2;
+        let sample = &solver.leader_samples[2 * mid];
+        let xk = 0.5 * solver.length_m();
+        let (h, xik) = solver.follower_rhs_sample(sample, xk, &q);
+        assert!((h.abs() - 1.0).abs() > 1e-2, "expected |h| != 1, got {h}");
+
+        let xi1 = solver.leader_twist_sample(sample, &q);
+        let (theta, dtheta_ds) = solver.torsion_value_sample(sample, &q);
+        let (sk, ck) = theta.sin_cos();
+        let cs = solver.tubes.follower.section_at(xk);
+        let dk = cs.centroid_offset_m * solver.settings.centroid_scale;
+        let dk_prime =
+            solver.tubes.follower.centroid_offset_derivative(xk) * solver.settings.centroid_scale;
+        let rel = relative_pose_from_sin_cos(sk, ck, sample.d1, dk);
+        let eta = rel.inverse().adjoint() * xi1;
+        let nu = Vector6::new(-1.0, 0.0, 0.0, 0.0, 0.0, -dk);
+        let mu = Vector6::new(
+            0.0,
+            0.0,
+            0.0,
+            0.0,
+            ck * sample.d1_prime - dk_prime,
+            -sk * sample.d1_prime,
+        );
+        let expected_h_xik = eta + nu * dtheta_ds + mu;
+        assert!((h * xik - expected_h_xik).norm() < 1e-12);
+    }
+
+    #[test]
+    fn magnus_commutator_achieves_fourth_order_3d_pose_integration() {
+        let make_solver = |samples_per_notch: usize| {
+            let design = SectionDesign::new(r1_config(), Material::PLA);
+            let tubes = SectionTubes::from_design(&design);
+            SectionSolver::new(
+                tubes,
+                SolverSettings {
+                    curvature_modes: 2,
+                    torsion_modes: 1,
+                    planar: false,
+                    samples_per_notch,
+                    ..Default::default()
+                },
+            )
+        };
+
+        let coarse = make_solver(2);
+        let medium = make_solver(4);
+        let reference = make_solver(32);
+
+        // Non-commuting 3D curvature field: all three axes have constant + linear modes.
+        let q = vec![4.0, 8.0, -3.0, 6.0, 5.0, -7.0, 0.0];
+        let g_coarse = coarse.forward_pass(&Pose::identity(), &q).last().unwrap().g1;
+        let g_medium = medium.forward_pass(&Pose::identity(), &q).last().unwrap().g1;
+        let g_ref = reference
+            .forward_pass(&Pose::identity(), &q)
+            .last()
+            .unwrap()
+            .g1;
+
+        let err_coarse = (g_coarse.to_matrix4() - g_ref.to_matrix4()).norm();
+        let err_medium = (g_medium.to_matrix4() - g_ref.to_matrix4()).norm();
+        assert!(err_medium < 1e-6, "medium error {err_medium:.3e}");
+        // Halving step size reduces 4th-order error by ~16x (vs ~4x for 2nd order).
+        assert!(
+            err_coarse / err_medium.max(1e-15) > 10.0,
+            "expected 4th-order convergence, got ratio {:.2} ({err_coarse:.3e} vs {err_medium:.3e})",
+            err_coarse / err_medium.max(1e-15)
+        );
     }
 }

@@ -619,20 +619,37 @@ impl ChainSolver {
             let d_base = section.solver.leader_offset_at(0.0).0;
             let base = centerline_base.compose(&translate_y(d_base));
 
-            let tip_wrench = if index + 1 < count {
-                interface[index]
-            } else {
-                *tip_load_world
-            };
-            let evaluation = section.solver.evaluate(
-                &base,
-                &modal[index],
-                t_plus[index],
-                &tip_wrench,
-                gravity_world,
-            );
-
             let d_tip = section.solver.leader_offset_at(section.solver.length_m()).0;
+            let evaluation = if index + 1 < count {
+                let tip_wrench = interface[index];
+                section.solver.evaluate(
+                    &base,
+                    &modal[index],
+                    t_plus[index],
+                    &tip_wrench,
+                    gravity_world,
+                )
+            } else {
+                // Transfer the centerline-tip external load across the centroid
+                // offset `-d_tip * b1Y` and distal `connector_m * b1X` to
+                // `leader_tip` with the lever-arm moment `r x F`.
+                let nodes = section.solver.forward_pass(&base, &modal[index]);
+                let leader_tip_rotation = nodes[nodes.len() - 1].g1.rotation;
+                let tip_wrench = transfer_tip_load_to_leader(
+                    tip_load_world,
+                    &leader_tip_rotation,
+                    d_tip,
+                    section.connector_m,
+                );
+                section.solver.evaluate_from_nodes(
+                    nodes,
+                    &modal[index],
+                    t_plus[index],
+                    &tip_wrench,
+                    gravity_world,
+                )
+            };
+
             let centerline_tip = evaluation.leader_tip.compose(&translate_y(-d_tip));
             centerline_link = centerline_tip.compose(&translate_x(section.connector_m));
 
@@ -643,10 +660,19 @@ impl ChainSolver {
 
         let mut residual = Vec::with_capacity(self.unknown_count());
         for (index, evaluation) in sections.iter().enumerate() {
-            residual.extend_from_slice(&evaluation.residual);
-            residual.push(evaluation.delta_a_m - targets_m[index]);
+            let scale = ResidualScale::for_section(&self.sections[index].solver);
+            let curvature_count = self.sections[index].solver.basis.curvature_coefficients();
+            for (row, &value) in evaluation.residual.iter().enumerate() {
+                if row < curvature_count {
+                    residual.push(value / scale.stiffness_n_m2);
+                } else {
+                    residual.push(value / scale.moment_n_m);
+                }
+            }
+            residual.push((evaluation.delta_a_m - targets_m[index]) / scale.length_m);
         }
         for index in 0..count.saturating_sub(1) {
+            let scale = ResidualScale::for_section(&self.sections[index].solver);
             // Interface wrenches are expressed in world orientation at the
             // preceding section's leader tip point.
             //
@@ -658,7 +684,12 @@ impl ChainSolver {
             let g_world_base = Pose::new(tip.rotation, Vector3::zeros()).compose(&g_tip_base);
             let back_reaction = g_world_base.wrench_from_child(&sections[index + 1].base_reaction);
             let difference = interface[index] - back_reaction;
-            residual.extend_from_slice(difference.as_slice());
+            for axis in 0..3 {
+                residual.push(difference[axis] / scale.moment_n_m);
+            }
+            for axis in 3..6 {
+                residual.push(difference[axis] / scale.force_n);
+            }
         }
 
         let residual_norm = residual
@@ -747,6 +778,60 @@ pub fn base_pose_for_design(design: &RobotDesign) -> Pose {
         design.base.roll_degrees as f64,
         design.base.pitch_degrees as f64,
         design.base.yaw_degrees as f64,
+    )
+}
+
+/// Characteristic scales for nondimensionalizing one section's residual rows so
+/// moments (N·m), actuation displacement (m), and interface forces (N) are
+/// balanced in `J^T J`.
+#[derive(Debug, Clone, Copy)]
+struct ResidualScale {
+    /// Characteristic bending stiffness `E * I` (N·m²), scaling curvature Ritz residuals.
+    stiffness_n_m2: f64,
+    /// Characteristic moment `E * I / L` (N·m), scaling torsion Ritz and interface moments.
+    moment_n_m: f64,
+    /// Characteristic force `E * I / L²` (N), scaling interface forces.
+    force_n: f64,
+    /// Characteristic length `L` (m), scaling actuation displacement residuals.
+    length_m: f64,
+}
+
+impl ResidualScale {
+    fn for_section(solver: &SectionSolver) -> Self {
+        let length_m = solver.length_m().max(1e-6);
+        let hooke = solver.tubes.leader.hooke_diagonal(0.5 * length_m);
+        let stiffness_n_m2 = hooke[2].max(hooke[1]).max(1e-9);
+        let moment_n_m = (stiffness_n_m2 / length_m).max(1e-9);
+        let force_n = (moment_n_m / length_m).max(1e-9);
+        Self {
+            stiffness_n_m2,
+            moment_n_m,
+            force_n,
+            length_m,
+        }
+    }
+}
+
+/// Transfers a world-frame wrench applied at the distal centerline tip (offset
+/// by `-d_tip * b1Y + connector_m * b1X` from `leader_tip`) to `leader_tip`,
+/// keeping world-frame orientation and adding the lever-arm moment `r x F`.
+fn transfer_tip_load_to_leader(
+    tip_load_world: &Vector6<f64>,
+    leader_tip_rotation: &Rotation3<f64>,
+    d_tip: f64,
+    connector_m: f64,
+) -> Vector6<f64> {
+    let moment = Vector3::new(tip_load_world[0], tip_load_world[1], tip_load_world[2]);
+    let force = Vector3::new(tip_load_world[3], tip_load_world[4], tip_load_world[5]);
+    let lever_world = leader_tip_rotation * Vector3::new(connector_m, -d_tip, 0.0);
+    let transferred_moment = moment + lever_world.cross(&force);
+    Vector6::new(
+        transferred_moment[0],
+        transferred_moment[1],
+        transferred_moment[2],
+        force[0],
+        force[1],
+        force[2],
     )
 }
 
@@ -906,5 +991,87 @@ mod tests {
         let tip = solution.tip_pose.translation;
         assert!(tip.norm().is_finite());
         assert!(solution.residual_norm < 1e-5);
+    }
+
+    #[test]
+    fn transfer_tip_load_adds_lever_arm_moment() {
+        let d_tip = 0.002;
+        let connector_m = 0.010;
+        let rot = Rotation3::from_axis_angle(&Vector3::z_axis(), std::f64::consts::FRAC_PI_2);
+        // Force along +X and +Z in world coordinates with an existing moment.
+        let load = Vector6::new(0.01, -0.02, 0.03, 2.0, -3.0, 4.0);
+        let transferred = transfer_tip_load_to_leader(&load, &rot, d_tip, connector_m);
+
+        // Local lever (connector_m, -d_tip, 0) rotated +90 deg about Z is
+        // (d_tip, connector_m, 0).
+        let lever_world = Vector3::new(d_tip, connector_m, 0.0);
+        let force = Vector3::new(2.0, -3.0, 4.0);
+        let expected_moment = Vector3::new(0.01, -0.02, 0.03) + lever_world.cross(&force);
+        for axis in 0..3 {
+            assert!((transferred[axis] - expected_moment[axis]).abs() < 1e-12);
+            assert!((transferred[axis + 3] - force[axis]).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn tip_load_lever_arm_increases_bending_with_distal_connector() {
+        let without_connector = RobotDesign::new(
+            BasePose::default(),
+            vec![ModuleDesign::Section(SectionDesign::new(
+                Config::new(3.0, 1.5, 1.0, 1.0, 5.0, 2.0, 5.0, 5.0, 15, 0.0),
+                Material::PLA,
+            ))],
+        );
+        let with_connector = RobotDesign::new(
+            BasePose::default(),
+            vec![ModuleDesign::Section(SectionDesign::new(
+                Config::new(3.0, 1.5, 1.0, 1.0, 5.0, 2.0, 5.0, 5.0, 15, 25.0),
+                Material::PLA,
+            ))],
+        );
+        let transverse_force = Vector6::new(0.0, 0.0, 0.0, 0.0, 0.05, 0.0);
+        let mut chain_no_conn = ChainSolver::new(&without_connector, settings(true)).unwrap();
+        let mut chain_with_conn = ChainSolver::new(&with_connector, settings(true)).unwrap();
+        let sol_no_conn = chain_no_conn
+            .solve(
+                &base_pose_for_design(&without_connector),
+                &[],
+                &[0.0],
+                &transverse_force,
+                &Vector3::zeros(),
+            )
+            .unwrap();
+        let sol_with_conn = chain_with_conn
+            .solve(
+                &base_pose_for_design(&with_connector),
+                &[],
+                &[0.0],
+                &transverse_force,
+                &Vector3::zeros(),
+            )
+            .unwrap();
+        assert!(sol_no_conn.converged);
+        assert!(sol_with_conn.converged);
+        // The 25 mm distal connector adds a positive Z moment at `leader_tip`,
+        // increasing deflection of the notched section itself.
+        let end_y_no_conn = sol_no_conn.sections[0].leader_tip.translation[1];
+        let end_y_with_conn = sol_with_conn.sections[0].leader_tip.translation[1];
+        assert!(
+            end_y_with_conn > end_y_no_conn + 1e-4,
+            "expected connector lever arm to increase deflection: {end_y_with_conn} vs {end_y_no_conn}"
+        );
+    }
+
+    #[test]
+    fn residual_scale_is_dimensionally_consistent() {
+        let design = single_design();
+        let chain = ChainSolver::new(&design, settings(false)).unwrap();
+        let scale = ResidualScale::for_section(&chain.sections[0].solver);
+        assert!(scale.stiffness_n_m2 > 0.0 && scale.stiffness_n_m2.is_finite());
+        assert!(scale.moment_n_m > 0.0 && scale.moment_n_m.is_finite());
+        assert!(scale.force_n > 0.0 && scale.force_n.is_finite());
+        assert!(scale.length_m > 0.0 && scale.length_m.is_finite());
+        assert!((scale.moment_n_m * scale.length_m - scale.stiffness_n_m2).abs() < 1e-12);
+        assert!((scale.force_n * scale.length_m - scale.moment_n_m).abs() < 1e-12);
     }
 }
