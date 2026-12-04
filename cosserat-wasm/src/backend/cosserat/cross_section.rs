@@ -195,10 +195,13 @@ impl ScalarProfile {
         }
     }
 
-    /// Builds the notch-depth profile for one tube.
+    /// Builds the notch-depth profile for the leader tube (proximal to distal).
     ///
-    /// `per_notch_mm` is indexed proximal to distal. When it is absent or has a
-    /// different length, values are resampled linearly to the number of
+    /// `per_notch_mm` is indexed proximal to distal. Following Oliver-Butler
+    /// Eq. (13) and the analytic model (`mechanics.ts`), each unit cell starts
+    /// with the bending notch followed by the uncut tooth, so notch `i` is
+    /// centred at `i * pitch + 0.5 * notch`. When `per_notch_mm` is absent or
+    /// has a different length, values are resampled linearly to the number of
     /// segments.
     pub fn from_notch_samples(
         config: &Config,
@@ -211,35 +214,43 @@ impl ScalarProfile {
         let pitch = uncut + notch;
 
         let x_m: Vec<f64> = (0..segments)
+            .map(|index| index as f64 * pitch + 0.5 * notch)
+            .collect();
+        let values = resample_notch_depths_m(segments, per_notch_mm, fallback_mm);
+
+        if segments == 1 {
+            Self::constant(values[0])
+        } else {
+            Self::spline(x_m, values)
+        }
+    }
+
+    /// Builds the notch-depth profile for the follower tube indexed distal to
+    /// proximal (`X_2 = 0` at the distal end of the notched span, matching
+    /// Tummers et al. Section 2.4.1 & Eq. 54).
+    ///
+    /// `per_notch_mm` is supplied proximal to distal (matching the design
+    /// convention) and reversed here. Because each proximal-to-distal unit cell
+    /// starts with the bending notch (`x1_j = j * pitch + 0.5 * notch`) and
+    /// ends with the uncut tooth, mirroring `X_2 = L - X_1` places reversed
+    /// notch `k = n - 1 - j` at `k * pitch + uncut + 0.5 * notch` (with the
+    /// distal uncut tooth adjacent to `X_2 = 0`, and any rigid end-effector
+    /// extension handled beyond `X_2 = 0` by the chain connector).
+    pub fn from_notch_samples_distal_to_proximal(
+        config: &Config,
+        per_notch_mm: Option<&[f64]>,
+        fallback_mm: f64,
+    ) -> Self {
+        let segments = config.segments.max(1);
+        let uncut = config.uncut_length as f64 * 1e-3;
+        let notch = config.notch_length as f64 * 1e-3;
+        let pitch = uncut + notch;
+
+        let x_m: Vec<f64> = (0..segments)
             .map(|index| index as f64 * pitch + uncut + 0.5 * notch)
             .collect();
-
-        let values: Vec<f64> = match per_notch_mm {
-            Some(values) if !values.is_empty() => {
-                let values: Vec<f64> = values.iter().map(|v| v * 1e-3).collect();
-                if values.len() == segments {
-                    values
-                } else if values.len() == 1 {
-                    vec![values[0]; segments]
-                } else {
-                    (0..segments)
-                        .map(|index| {
-                            let t = if segments == 1 {
-                                0.0
-                            } else {
-                                index as f64 / (segments - 1) as f64
-                            };
-                            let position = t * (values.len() - 1) as f64;
-                            let low = position.floor() as usize;
-                            let high = position.ceil() as usize;
-                            let fraction = position - low as f64;
-                            values[low] * (1.0 - fraction) + values[high] * fraction
-                        })
-                        .collect()
-                }
-            }
-            _ => vec![fallback_mm * 1e-3; segments],
-        };
+        let mut values = resample_notch_depths_m(segments, per_notch_mm, fallback_mm);
+        values.reverse();
 
         if segments == 1 {
             Self::constant(values[0])
@@ -312,6 +323,39 @@ impl ScalarProfile {
     }
 }
 
+fn resample_notch_depths_m(
+    segments: usize,
+    per_notch_mm: Option<&[f64]>,
+    fallback_mm: f64,
+) -> Vec<f64> {
+    match per_notch_mm {
+        Some(values) if !values.is_empty() => {
+            let values: Vec<f64> = values.iter().map(|v| v * 1e-3).collect();
+            if values.len() == segments {
+                values
+            } else if values.len() == 1 {
+                vec![values[0]; segments]
+            } else {
+                (0..segments)
+                    .map(|index| {
+                        let t = if segments == 1 {
+                            0.0
+                        } else {
+                            index as f64 / (segments - 1) as f64
+                        };
+                        let position = t * (values.len() - 1) as f64;
+                        let low = position.floor() as usize;
+                        let high = position.ceil() as usize;
+                        let fraction = position - low as f64;
+                        values[low] * (1.0 - fraction) + values[high] * fraction
+                    })
+                    .collect()
+            }
+        }
+        _ => vec![fallback_mm * 1e-3; segments],
+    }
+}
+
 fn natural_cubic_second_derivatives(x: &[f64], y: &[f64]) -> Vec<f64> {
     let n = x.len();
     let mut second = vec![0.0; n];
@@ -371,6 +415,29 @@ impl TubeProfile {
             radius_outer_m: radius_outer_mm * 1e-3,
             radius_inner_m: radius_inner_mm * 1e-3,
             depth_m: ScalarProfile::from_notch_samples(config, per_notch_mm, depth_mm),
+            material,
+            shear_modulus_override_pa: None,
+        }
+    }
+
+    /// Builds a follower tube profile whose arc-length coordinate `X_2` runs
+    /// distal to proximal (`X_2 = 0` at the distal tip).
+    pub fn from_follower_config(
+        config: &Config,
+        radius_outer_mm: f64,
+        radius_inner_mm: f64,
+        depth_mm: f64,
+        per_notch_mm: Option<&[f64]>,
+        material: Material,
+    ) -> Self {
+        Self {
+            radius_outer_m: radius_outer_mm * 1e-3,
+            radius_inner_m: radius_inner_mm * 1e-3,
+            depth_m: ScalarProfile::from_notch_samples_distal_to_proximal(
+                config,
+                per_notch_mm,
+                depth_mm,
+            ),
             material,
             shear_modulus_override_pa: None,
         }
@@ -441,7 +508,7 @@ impl SectionTubes {
             section.notch_depths_outer_mm.as_deref(),
             section.material,
         );
-        let follower = TubeProfile::from_config(
+        let follower = TubeProfile::from_follower_config(
             config,
             config.radius_inner as f64,
             config.inner_bore_radius() as f64,
@@ -630,15 +697,69 @@ mod tests {
     fn per_notch_profile_is_resampled_and_interpolated() {
         let config = Config::new(10.0, 5.0, 3.0, 1.5, 5.0, 5.0, 5.0, 5.0, 4, 0.0);
         let profile = ScalarProfile::from_notch_samples(&config, Some(&[1.0, 2.0, 3.0, 4.0]), 0.0);
-        // The section starts with an uncut tooth, matching the kinematic model:
-        // notch `i` is centred at `i * pitch + uncut + notch / 2`.
+        // Each unit cell starts with the bending notch followed by the uncut
+        // tooth, matching Oliver-Butler Eq. (13) and `mechanics.ts`:
+        // notch `i` is centred at `i * pitch + notch / 2`.
         let pitch = 10.0e-3;
-        let first = 5.0e-3 + 0.5 * 5.0e-3;
+        let first = 0.5 * 5.0e-3;
         assert!(close(profile.value(first), 1.0e-3, 1e-12));
         assert!(close(profile.value(first + 3.0 * pitch), 4.0e-3, 1e-12));
         // Linear input, so the natural spline is linear between samples.
         let mid = first + 0.5 * pitch;
         assert!(close(profile.value(mid), 1.5e-3, 1e-12));
+    }
+
+    #[test]
+    fn follower_profile_is_reversed_distal_to_proximal() {
+        let config = Config::new(10.0, 5.0, 3.0, 1.5, 5.0, 2.5, 4.0, 6.0, 4, 5.0);
+        let mut design = crate::backend::SectionDesign::new(config, Material::PLA);
+        let outer_depths = vec![1.0, 2.0, 3.0, 4.0];
+        let inner_depths = vec![0.5, 1.5, 2.5, 3.5];
+        design.notch_depths_outer_mm = Some(outer_depths.clone());
+        design.notch_depths_inner_mm = Some(inner_depths.clone());
+
+        let tubes = SectionTubes::from_design(&design);
+        let notch = 4.0e-3;
+        let uncut = 6.0e-3;
+        let pitch = notch + uncut;
+
+        for index in 0..4 {
+            let x1 = index as f64 * pitch + 0.5 * notch;
+            let x2_rest = tubes.length_m - x1;
+            assert!(
+                close(tubes.leader.depth_m.value(x1), outer_depths[index] * 1e-3, 1e-12),
+                "leader notch {index}"
+            );
+            assert!(
+                close(
+                    tubes.follower.depth_m.value(x2_rest),
+                    inner_depths[index] * 1e-3,
+                    1e-12
+                ),
+                "follower notch {index} at x2_rest={x2_rest}"
+            );
+        }
+
+        // Near X_2 = 0 (distal tip), follower sees the distal-most notch depth;
+        // near X_2 = length_m (proximal base), it sees the proximal-most depth.
+        assert!(close(tubes.follower.depth_m.value(0.0), 3.5e-3, 1e-12));
+        assert!(close(
+            tubes.follower.depth_m.value(uncut + 0.5 * notch),
+            3.5e-3,
+            1e-12
+        ));
+        assert!(close(
+            tubes.follower.depth_m.value(tubes.length_m),
+            0.5e-3,
+            1e-12
+        ));
+
+        // Increasing proximal-to-distal depth means positive leader slope and
+        // negative follower slope in distal-to-proximal X_2 coordinates.
+        let mid_x1 = 1.5 * pitch + 0.5 * notch;
+        let mid_x2 = tubes.length_m - mid_x1;
+        assert!(tubes.leader.depth_derivative(mid_x1) > 0.0);
+        assert!(tubes.follower.depth_derivative(mid_x2) < 0.0);
     }
 
     #[test]
