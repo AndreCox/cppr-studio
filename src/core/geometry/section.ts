@@ -35,29 +35,34 @@ export interface SectionProps {
 
 const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
 
-/** Composite Simpson integration. */
-function simpson(f: (x: number) => number, a: number, b: number, n = 160): number {
-  if (!(b > a)) return 0;
-  const m = n % 2 === 0 ? n : n + 1;
-  const h = (b - a) / m;
-  let sum = f(a) + f(b);
-  for (let i = 1; i < m; i++) sum += f(a + i * h) * (i % 2 === 1 ? 4 : 2);
-  return (sum * h) / 3;
-}
-
-/** Integrate over [a,b], splitting at r0 to keep the integrand smooth. */
-function simpsonSplit(
-  f: (x: number) => number,
-  a: number,
-  b: number,
-  r0: number | null,
-  n = 160,
-): number {
-  if (!(b > a)) return 0;
-  if (r0 !== null && r0 > a + 1e-9 && r0 < b - 1e-9) {
-    return simpson(f, a, r0, n / 2) + simpson(f, r0, b, n / 2);
+/**
+ * Closed-form area, first moment M_y = ∫ x dA, and origin second moments
+ * I_yy = ∫ x² dA, I_xx = ∫ y² dA for the disk x² + y² ≤ r² clipped to x ≤ c.
+ */
+function diskSegment(
+  r: number,
+  c: number,
+): { area: number; My: number; Iyy: number; Ixx: number } {
+  if (r <= 0 || c <= -r) {
+    return { area: 0, My: 0, Iyy: 0, Ixx: 0 };
   }
-  return simpson(f, a, b, n);
+  const r2 = r * r;
+  const r4 = r2 * r2;
+  if (c >= r) {
+    const I = 0.25 * Math.PI * r4;
+    return { area: Math.PI * r2, My: 0, Iyy: I, Ixx: I };
+  }
+  const phi = Math.acos(clamp(c / r, -1, 1));
+  const alpha = Math.PI - phi;
+  const s2 = Math.sin(2 * phi);
+  const s4 = Math.sin(4 * phi);
+  const y = Math.sqrt(Math.max(0, r2 - c * c));
+  return {
+    area: r2 * (alpha + 0.5 * s2),
+    My: (-2 / 3) * y * y * y,
+    Iyy: 0.25 * r4 * (alpha + 0.25 * s4),
+    Ixx: 0.25 * r4 * (alpha + (2 / 3) * s2 - (1 / 12) * s4),
+  };
 }
 
 /**
@@ -79,37 +84,50 @@ export function sectionProps(tube: TubeGeometry, cutType: CutType, gRaw: number)
     };
   }
 
-  let thetaOf: (r: number) => number;
-  let split: number | null = null;
+  let theta: number;
   let xMax: number;
-  if (cutType === 'chord') {
-    const c = R - g;
-    xMax = c;
-    thetaOf = (r) => Math.acos(clamp(c / r, -1, 1));
-    split = Math.abs(c);
-  } else {
-    const theta = clamp(g / R, 0, Math.PI);
-    xMax = R * Math.cos(theta);
-    thetaOf = () => theta;
-    split = null;
-  }
-
   let area = 0;
   let My = 0;
   let Iyy = 0;
   let Ixx = 0;
-  const simpsonN = cutType === 'chord' ? 120 : 80;
 
-  area = simpsonSplit((r) => 2 * (Math.PI - thetaOf(r)) * r, a, R, split, simpsonN);
-  My = simpsonSplit((r) => -2 * r * r * Math.sin(thetaOf(r)), a, R, split, simpsonN);
-  Iyy = simpsonSplit(
-    (r) => r * r * r * (Math.PI - thetaOf(r) - Math.sin(2 * thetaOf(r)) / 2),
-    a, R, split, simpsonN,
-  );
-  Ixx = simpsonSplit(
-    (r) => r * r * r * (Math.PI - thetaOf(r) + Math.sin(2 * thetaOf(r)) / 2),
-    a, R, split, simpsonN,
-  );
+  if (cutType === 'chord') {
+    const c = R - g;
+    theta = Math.acos(clamp(c / R, -1, 1));
+    xMax = c;
+    const outer = diskSegment(R, c);
+    const inner = diskSegment(a, c);
+    area = Math.max(0, outer.area - inner.area);
+    My = outer.My - inner.My;
+    Iyy = outer.Iyy - inner.Iyy;
+    Ixx = outer.Ixx - inner.Ixx;
+  } else {
+    theta = clamp(g / R, 0, Math.PI);
+    xMax = Math.cos(theta) >= 0 ? R * Math.cos(theta) : a * Math.cos(theta);
+    if (theta <= 0) {
+      const R2 = R * R;
+      const a2 = a * a;
+      const I = 0.25 * Math.PI * (R2 * R2 - a2 * a2);
+      area = Math.PI * (R2 - a2);
+      My = 0;
+      Iyy = I;
+      Ixx = I;
+    } else if (theta < Math.PI) {
+      const alpha = Math.PI - theta;
+      const s = Math.sin(theta);
+      const s2 = Math.sin(2 * theta);
+      const R2 = R * R;
+      const a2 = a * a;
+      const R3 = R2 * R;
+      const a3 = a2 * a;
+      const R4 = R2 * R2;
+      const a4 = a2 * a2;
+      area = alpha * (R2 - a2);
+      My = (-2 / 3) * s * (R3 - a3);
+      Iyy = 0.25 * (alpha - 0.5 * s2) * (R4 - a4);
+      Ixx = 0.25 * (alpha + 0.5 * s2) * (R4 - a4);
+    }
+  }
 
   const xbar = area > 1e-12 ? My / area : -R;
   const IyyC = Math.max(0, Iyy - area * xbar * xbar);
@@ -117,11 +135,11 @@ export function sectionProps(tube: TubeGeometry, cutType: CutType, gRaw: number)
   const remainingWidth =
     cutType === 'chord'
       ? Math.max(0, 2 * R - g)
-      : Math.max(0, (R + a) * (Math.PI - clamp(g / R, 0, Math.PI)));
+      : Math.max(0, (R + a) * (Math.PI - theta));
 
   return {
     g,
-    theta: thetaOf(R),
+    theta,
     area,
     xbar,
     gamma: Math.max(0, -xbar),

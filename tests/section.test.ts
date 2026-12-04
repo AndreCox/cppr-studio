@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { cutParamRange, loopArea, sectionLoops, sectionProps, sectionTable } from '../src/core/geometry/section';
+import {
+  cutParamRange,
+  edgeStrains,
+  loopArea,
+  sectionLoops,
+  sectionProps,
+  sectionTable,
+} from '../src/core/geometry/section';
 
 const close = (a: number, b: number, rel = 1e-6, abs = 1e-9) =>
   expect(Math.abs(a - b)).toBeLessThanOrEqual(Math.max(abs, Math.abs(b) * rel));
@@ -13,6 +20,7 @@ describe('notched tube cross-section (chord cut)', () => {
     const a = tube.id / 2;
     close(p.area, Math.PI * (R * R - a * a));
     close(p.Iyy, (Math.PI / 4) * (R ** 4 - a ** 4));
+    close(p.Ixx, (Math.PI / 4) * (R ** 4 - a ** 4));
     close(p.gamma, 0, 1, 1e-9);
     close(p.xMax, R);
     close(p.remainingWidth, 2 * R);
@@ -29,12 +37,44 @@ describe('notched tube cross-section (chord cut)', () => {
     }
   });
 
-  it('matches the analytic centroid of a half-annulus (g = OD/2)', () => {
+  it('matches the analytic centroid and moments of a half-annulus (g = OD/2)', () => {
     const R = tube.od / 2;
     const a = tube.id / 2;
     const p = sectionProps(tube, 'chord', R);
+    const area = 0.5 * Math.PI * (R * R - a * a);
     const xbar = (-4 * (R ** 3 - a ** 3)) / (3 * Math.PI * (R ** 2 - a ** 2));
-    expect(p.xbar).toBeCloseTo(xbar, 6);
+    const Ixx = (Math.PI / 8) * (R ** 4 - a ** 4);
+    const Iyy = Ixx - area * xbar * xbar;
+    close(p.area, area, 1e-12);
+    close(p.xbar, xbar, 1e-12);
+    close(p.Ixx, Ixx, 1e-12);
+    close(p.Iyy, Iyy, 1e-12);
+  });
+
+  it('matches closed-form circular segment for a deep chord cut beyond the inner bore', () => {
+    const R = tube.od / 2;
+    const a = tube.id / 2;
+    // c = -a - 0.5 * (R - a) lies strictly beyond the inner bore (−R < c < −a)
+    const c = -a - 0.5 * (R - a);
+    const g = R - c;
+    const p = sectionProps(tube, 'chord', g);
+    const phi = Math.acos(c / R);
+    const alpha = Math.PI - phi;
+    const y = Math.sqrt(R * R - c * c);
+    const area = R * R * (alpha + 0.5 * Math.sin(2 * phi));
+    const My = (-2 / 3) * y ** 3;
+    const xbar = My / area;
+    const Iyy0 = 0.25 * R ** 4 * (alpha + 0.25 * Math.sin(4 * phi));
+    const Ixx0 = 0.25 * R ** 4 * (alpha + (2 / 3) * Math.sin(2 * phi) - (1 / 12) * Math.sin(4 * phi));
+    close(p.area, area, 1e-12);
+    close(p.xbar, xbar, 1e-12);
+    close(p.Iyy, Iyy0 - area * xbar * xbar, 1e-12);
+    close(p.Ixx, Ixx0, 1e-12);
+
+    const empty = sectionProps(tube, 'chord', 2 * R);
+    expect(empty.area).toBe(0);
+    expect(empty.Iyy).toBe(0);
+    expect(empty.Ixx).toBe(0);
   });
 
   it('produces a closed C-shaped boundary for a deep notch', () => {
@@ -68,9 +108,23 @@ describe('radial cut', () => {
   const tube = { od: 4.02, id: 3.7 };
 
   it('reduces to the full annulus at g = 0', () => {
+    const R = tube.od / 2;
+    const a = tube.id / 2;
     const p = sectionProps(tube, 'radial', 0);
-    close(p.area, Math.PI * (4.02 ** 2 - 3.7 ** 2) / 4);
-    close(p.gamma, 0, 1, 1e-9);
+    close(p.area, Math.PI * (R * R - a * a), 1e-12);
+    close(p.Iyy, (Math.PI / 4) * (R ** 4 - a ** 4), 1e-12);
+    close(p.Ixx, (Math.PI / 4) * (R ** 4 - a ** 4), 1e-12);
+    close(p.gamma, 0, 1, 1e-12);
+  });
+
+  it('matches the half-annulus chord cut at theta = pi/2', () => {
+    const R = tube.od / 2;
+    const pr = sectionProps(tube, 'radial', (Math.PI / 2) * R);
+    const pc = sectionProps(tube, 'chord', R);
+    close(pr.area, pc.area, 1e-12);
+    close(pr.xbar, pc.xbar, 1e-12);
+    close(pr.Iyy, pc.Iyy, 1e-12);
+    close(pr.Ixx, pc.Ixx, 1e-12);
   });
 
   it('matches the closed-form annular sector centroid', () => {
@@ -81,8 +135,23 @@ describe('radial cut', () => {
     // centroid x of annulus sector [θ, 2π−θ]
     const xbar =
       (-2 * Math.sin(theta) * (R ** 3 - a ** 3)) / (3 * (Math.PI - theta) * (R ** 2 - a ** 2));
-    close(p.xbar, xbar, 1e-9);
-    close(p.area, (Math.PI - theta) * (R * R - a * a), 1e-9);
+    close(p.xbar, xbar, 1e-12);
+    close(p.area, (Math.PI - theta) * (R * R - a * a), 1e-12);
+  });
+
+  it('uses inner-wall xMax and yields positive cut-edge strain for deep cuts (120° and 150°)', () => {
+    const R = tube.od / 2;
+    const a = tube.id / 2;
+    for (const deg of [120, 150]) {
+      const theta = (deg * Math.PI) / 180;
+      const p = sectionProps(tube, 'radial', theta * R);
+      const expectedXMax = a * Math.cos(theta);
+      close(p.xMax, expectedXMax, 1e-12);
+      expect(p.xMax).toBeGreaterThan(p.xbar);
+      const strains = edgeStrains(p, 0.05);
+      expect(strains.cut).toBeGreaterThan(0);
+      close(strains.cut, 0.05 * (expectedXMax - p.xbar), 1e-12);
+    }
   });
 
   it('gives the expected remaining width', () => {
