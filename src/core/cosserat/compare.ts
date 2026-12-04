@@ -1,6 +1,6 @@
 import type { SegmentResult } from '../types';
 import { actuationAt } from '../design/robot';
-import type { CosseratResult, CosseratSectionResult } from './solver';
+import { stitchCosseratSections, type CosseratResult, type CosseratSectionResult } from './solver';
 
 export interface CurvePoint { x: number; z: number }
 
@@ -45,8 +45,13 @@ export function localizeSection(section: CosseratSectionResult): LocalCurve {
 }
 
 export function sectionFor(cosserat: CosseratResult, segmentId: string): CosseratSectionResult | null {
-  const index = cosserat.segmentIds.indexOf(segmentId);
-  return index >= 0 ? cosserat.sections[index] ?? null : null;
+  const matching: CosseratSectionResult[] = [];
+  for (let i = 0; i < cosserat.segmentIds.length; i++) {
+    if (cosserat.segmentIds[i] === segmentId && cosserat.sections[i]) {
+      matching.push(cosserat.sections[i]);
+    }
+  }
+  return stitchCosseratSections(matching);
 }
 
 /** Resamples a polyline at equal arc-length intervals. */

@@ -1,6 +1,6 @@
 import type { Project, RobotResult } from '../types';
 import { quatFromMat, type RobotAssembly } from '../design/robot';
-import type { CosseratFrame, CosseratResult } from './solver';
+import { stitchCosseratSections, type CosseratFrame, type CosseratResult, type CosseratSectionResult } from './solver';
 
 function frameMatrix(frame: CosseratFrame): [number, number, number, number, number, number, number, number, number] {
   const p = frame.pose;
@@ -32,6 +32,11 @@ function frameAt(frames: CosseratFrame[], sMm: number): CosseratFrame | null {
  * Adapts the rod solver output to the renderer's assembly structure. Notch
  * rings are placed at each designed notch arc length using the solved leader
  * frame, so they follow the actual 3D bend rather than the planar prediction.
+ *
+ * When a segment was split into multiple same-sign sub-sections (e.g. an
+ * S-curve), consecutive sections with the same `segmentId` are stitched back
+ * into a single world segment so 3D mesh deformation stays 1-to-1 with app
+ * segments.
  */
 export function buildCosseratAssembly(
   project: Project,
@@ -43,11 +48,23 @@ export function buildCosseratAssembly(
   const worldShape: [number, number, number][] = [];
   let totalLength = 0;
 
+  const grouped: { segmentId: string; sections: CosseratSectionResult[] }[] = [];
   cosserat.sections.forEach((section, index) => {
     const segmentId = cosserat.segmentIds[index];
+    if (!segmentId) return;
+    const prev = grouped[grouped.length - 1];
+    if (prev && prev.segmentId === segmentId) {
+      prev.sections.push(section);
+    } else {
+      grouped.push({ segmentId, sections: [section] });
+    }
+  });
+
+  grouped.forEach(({ segmentId, sections }) => {
+    const section = stitchCosseratSections(sections);
     const cfg = enabled.find((s) => s.id === segmentId);
     const res = result.segments.find((r) => r.segmentId === segmentId);
-    if (!cfg || !res || section.centerline.length < 2) return;
+    if (!section || !cfg || !res || section.centerline.length < 2) return;
     const points = section.centerline;
     const notches = res.notches.map((notch) => {
       const frame = frameAt(section.leader, notch.zCenter);
