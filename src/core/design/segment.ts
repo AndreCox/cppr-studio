@@ -443,7 +443,7 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
       st.outerBackbone / allowO, st.outerCut / allowO,
       st.innerBackbone / allowI, st.innerCut / allowI,
     );
-    const tauEst = Math.abs(tensionAt(pair, kappaSigned));
+    const tauEst = pair.d > 1e-12 && kAbs > 1e-9 ? Math.abs(tensionAt(pair, kappaSigned)) : 0;
     const hCrit = tauEst > 1e-9 ? Math.PI * Math.sqrt(pair.EIInner / tauEst) : Infinity;
     const notch: NotchResult = {
       index: j,
@@ -509,10 +509,10 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
     z += h + c;
   }
 
-  const worstEI = notchResults.reduce(
-    (a, n) => Math.max(a, Math.abs(n.EIOuter - n.EIInner) / Math.max(1e-9, n.EIOuter, n.EIInner)),
-    0,
-  );
+  const worstEI = notchResults.reduce((a, n) => {
+    if (n.gOuter <= 1e-9 && n.gInner <= 1e-9) return a;
+    return Math.max(a, Math.abs(n.EIOuter - n.EIInner) / Math.max(1e-9, n.EIOuter, n.EIInner));
+  }, 0);
   if (worstEI > 0.25) {
     errors.push(
       'The inner tube cannot match the outer notch rigidity (EI mismatch ' +
