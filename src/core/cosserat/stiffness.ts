@@ -10,6 +10,17 @@ export interface TipForce {
   elevationDeg: number;
 }
 
+export interface ProjectedTipForce {
+  /** Unit direction of the modelled force, or `[0, 0, 0]` when zero in-plane. */
+  forceUnit: [number, number, number];
+  /** World-frame force vector actually applied to the solver, N. */
+  forceVector: [number, number, number];
+  /** Magnitude of the modelled force vector, N (`F * cos(theta)` in planar mode). */
+  appliedMagnitude: number;
+  /** Norm of the projected unit direction (`cos(theta)` in planar mode, `1` in 3D). */
+  inPlaneScale: number;
+}
+
 export interface TipStiffnessResult {
   force: TipForce;
   forceUnit: [number, number, number];
@@ -48,6 +59,45 @@ export function tipForceVector(force: TipForce): [number, number, number] {
   return [x * m, y * m, z * m];
 }
 
+/**
+ * Resolves the world-frame tip force applied to the Cosserat solver.
+ *
+ * In planar 2D mode the reduction only carries the base bending plane (world X–Z),
+ * so the requested force is projected orthogonally onto `[ux, 0, uz]` without
+ * renormalizing: the in-plane component has magnitude `F * cos(theta)` rather than
+ * silently applying the full off-plane magnitude `F`.
+ */
+export function projectTipForce(force: TipForce, plan2d: boolean): ProjectedTipForce {
+  const magnitude = Math.max(0, force.magnitude);
+  const rawUnit = tipForceUnit(force);
+  const projected: [number, number, number] = plan2d ? [rawUnit[0], 0, rawUnit[2]] : rawUnit;
+  const inPlaneScale = Math.hypot(...projected);
+  if (inPlaneScale <= 1e-9) {
+    return {
+      forceUnit: [0, 0, 0],
+      forceVector: [0, 0, 0],
+      appliedMagnitude: 0,
+      inPlaneScale: 0,
+    };
+  }
+  const forceUnit: [number, number, number] = [
+    projected[0] / inPlaneScale,
+    projected[1] / inPlaneScale,
+    projected[2] / inPlaneScale,
+  ];
+  const forceVector: [number, number, number] = [
+    projected[0] * magnitude,
+    projected[1] * magnitude,
+    projected[2] * magnitude,
+  ];
+  return {
+    forceUnit,
+    forceVector,
+    appliedMagnitude: magnitude * inPlaneScale,
+    inPlaneScale,
+  };
+}
+
 function lastLeaderFrame(result: CosseratResult) {
   const section = result.sections[result.sections.length - 1];
   if (!section) return null;
@@ -83,26 +133,14 @@ export async function solveTipStiffness(
   opts: TipStiffnessOptions,
 ): Promise<TipStiffnessResult> {
   const force = { ...opts.force, magnitude: Math.max(0, opts.force.magnitude) };
-  const rawUnit = tipForceUnit(force);
-  // The planar reduction only carries the base bending plane (world X-Z).
-  // Project the requested force into it so the 2D result remains well posed.
-  const projected = opts.plan2d ? [rawUnit[0], 0, rawUnit[2]] as [number, number, number] : rawUnit;
-  const projectedLength = Math.hypot(...projected);
-  const forceUnit: [number, number, number] = projectedLength > 1e-9
-    ? [projected[0] / projectedLength, projected[1] / projectedLength, projected[2] / projectedLength]
-    : [0, 0, 0];
-  const forceVector: [number, number, number] = [
-    forceUnit[0] * force.magnitude,
-    forceUnit[1] * force.magnitude,
-    forceUnit[2] * force.magnitude,
-  ];
+  const { forceUnit, forceVector, appliedMagnitude } = projectTipForce(force, opts.plan2d);
   const base: CosseratOptions = {
     fraction: opts.fraction,
     gravityEnabled: opts.gravityEnabled,
     planar: opts.plan2d,
   };
   const baseline = await solveCosserat(project, result, base);
-  const loaded = force.magnitude > 1e-12 && projectedLength > 1e-9
+  const loaded = appliedMagnitude > 1e-12
     ? await solveCosserat(project, result, {
         ...base,
         tipLoadWorld: [0, 0, 0, forceVector[0], forceVector[1], forceVector[2]],
@@ -118,12 +156,12 @@ export async function solveTipStiffness(
   ];
   const displacementMagnitude = Math.hypot(...displacement);
   const along = displacement[0] * forceUnit[0] + displacement[1] * forceUnit[1] + displacement[2] * forceUnit[2];
-  const deflectionAngleDeg = displacementMagnitude > 1e-9
+  const deflectionAngleDeg = appliedMagnitude > 1e-12 && displacementMagnitude > 1e-9
     ? (Math.acos(Math.max(-1, Math.min(1, along / displacementMagnitude))) * 180) / Math.PI
     : 0;
-  const effectiveStiffness = along > 1e-9 ? force.magnitude / along : null;
-  const overallStiffness = displacementMagnitude > 1e-9 ? force.magnitude / displacementMagnitude : null;
-  const compliance = force.magnitude > 1e-12 && displacementMagnitude > 1e-9 ? displacementMagnitude / force.magnitude : null;
+  const effectiveStiffness = appliedMagnitude > 1e-12 && along > 1e-9 ? appliedMagnitude / along : null;
+  const overallStiffness = appliedMagnitude > 1e-12 && displacementMagnitude > 1e-9 ? appliedMagnitude / displacementMagnitude : null;
+  const compliance = appliedMagnitude > 1e-12 && displacementMagnitude > 1e-9 ? displacementMagnitude / appliedMagnitude : null;
   const converged = baseline.converged && loaded.converged;
   const message = [baseline.message, loaded.message].filter(Boolean).join(' · ') || null;
 
