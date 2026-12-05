@@ -443,7 +443,7 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
       st.outerBackbone / allowO, st.outerCut / allowO,
       st.innerBackbone / allowI, st.innerCut / allowI,
     );
-    const tauEst = Math.abs(tensionAt(pair, kappaSigned));
+    const tauEst = pair.d > 1e-12 && kAbs > 1e-9 ? Math.abs(tensionAt(pair, kappaSigned)) : 0;
     const hCrit = tauEst > 1e-9 ? Math.PI * Math.sqrt(pair.EIInner / tauEst) : Infinity;
     const notch: NotchResult = {
       index: j,
@@ -473,7 +473,7 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
       strainInnerCut: st.innerCut,
       strainMax: st.max,
       strainUtilisation: util,
-      bucklingRatio: hCrit > 0 && Number.isFinite(hCrit) ? h / hCrit : Infinity,
+      bucklingRatio: hCrit <= 0 ? Infinity : Number.isFinite(hCrit) ? h / hCrit : 0,
       closureLimit: pair.kappaClamp,
       depthCapped: dsn.capped,
       EIUnmatched: dsn.EIUnmatched,
@@ -509,10 +509,10 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
     z += h + c;
   }
 
-  const worstEI = notchResults.reduce(
-    (a, n) => Math.max(a, Math.abs(n.EIOuter - n.EIInner) / Math.max(1e-9, n.EIOuter, n.EIInner)),
-    0,
-  );
+  const worstEI = notchResults.reduce((a, n) => {
+    if (n.gOuter <= 1e-9 && n.gInner <= 1e-9) return a;
+    return Math.max(a, Math.abs(n.EIOuter - n.EIInner) / Math.max(1e-9, n.EIOuter, n.EIInner));
+  }, 0);
   if (worstEI > 0.25) {
     errors.push(
       'The inner tube cannot match the outer notch rigidity (EI mismatch ' +
@@ -608,15 +608,13 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
   const qs = fractions.map((f) => f * qDesign);
   const sweep = qs.length ? sweepActuation(notches, qs, { lockout: cfg.firstNotchLockout }) : [];
 
-  const massVolume =
-    notchResults.reduce((acc, r) => {
-      const so = sectionProps(outer, cfg.cutType, r.gOuter);
-      const si = sectionProps(inner, cfg.cutType, r.gInner);
-      return acc + (so.area + si.area) * r.h;
-    }, 0) +
-    Math.PI * ((outer.od / 2) ** 2 - (outer.id / 2) ** 2) * n * c +
-    Math.PI * ((inner.od / 2) ** 2 - (inner.id / 2) ** 2) * n * c;
-  const mass = (massVolume * (matO.density + matI.density)) / 2 / 1000;
+  let outerVol = Math.PI * ((outer.od / 2) ** 2 - (outer.id / 2) ** 2) * n * c;
+  let innerVol = Math.PI * ((inner.od / 2) ** 2 - (inner.id / 2) ** 2) * n * c;
+  for (const r of notchResults) {
+    outerVol += sectionProps(outer, cfg.cutType, r.gOuter).area * r.h;
+    innerVol += sectionProps(inner, cfg.cutType, r.gInner).area * r.h;
+  }
+  const mass = (outerVol * matO.density + innerVol * matI.density) / 1000;
 
   return {
     segmentId: cfg.id,
