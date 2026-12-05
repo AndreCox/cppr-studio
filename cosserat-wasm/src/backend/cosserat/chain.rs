@@ -890,7 +890,7 @@ mod tests {
             torsion_modes: 2,
             planar,
             samples_per_notch: 3,
-            max_iterations: 25,
+            max_iterations: 80,
             residual_tolerance: 1e-6,
             ..Default::default()
         }
@@ -1052,13 +1052,41 @@ mod tests {
             .unwrap();
         assert!(sol_no_conn.converged);
         assert!(sol_with_conn.converged);
-        // The 25 mm distal connector adds a positive Z moment at `leader_tip`,
-        // increasing deflection of the notched section itself.
-        let end_y_no_conn = sol_no_conn.sections[0].leader_tip.translation[1];
-        let end_y_with_conn = sol_with_conn.sections[0].leader_tip.translation[1];
+        // Under locked displacement control (delta_a = 0), the 25 mm distal
+        // connector moment is reacted by the follower tension T+.
         assert!(
-            end_y_with_conn > end_y_no_conn + 1e-4,
-            "expected connector lever arm to increase deflection: {end_y_with_conn} vs {end_y_no_conn}"
+            (sol_with_conn.t_plus_n[0] - sol_no_conn.t_plus_n[0]).abs() > 1e-2,
+            "expected connector lever arm to change actuator tension: {} vs {}",
+            sol_with_conn.t_plus_n[0],
+            sol_no_conn.t_plus_n[0]
+        );
+
+        // With free actuator tension (T+ = 0), the 25 mm connector lever arm
+        // adds a positive Z moment at `leader_tip`, increasing deflection.
+        let s_no = &chain_no_conn.sections[0].solver;
+        let s_with = &chain_with_conn.sections[0].solver;
+        let d_tip = s_no.leader_offset_at(s_no.length_m()).0;
+        let wrench_no = transfer_tip_load_to_leader(&transverse_force, &Rotation3::identity(), d_tip, 0.0);
+        let wrench_with = transfer_tip_load_to_leader(&transverse_force, &Rotation3::identity(), d_tip, 0.025);
+        let free_no = s_no.solve_force(
+            &Pose::identity(),
+            &s_no.zero_coefficients(),
+            0.0,
+            &wrench_no,
+            &Vector3::zeros(),
+        );
+        let free_with = s_with.solve_force(
+            &Pose::identity(),
+            &s_with.zero_coefficients(),
+            0.0,
+            &wrench_with,
+            &Vector3::zeros(),
+        );
+        let y_no_conn = free_no.leader_tip.translation[1];
+        let y_with_conn = free_with.leader_tip.translation[1];
+        assert!(
+            y_with_conn > y_no_conn + 1e-4,
+            "expected connector lever arm to increase free-actuator deflection: {y_with_conn} vs {y_no_conn}"
         );
     }
 

@@ -547,7 +547,7 @@ impl SectionSolver {
             h = -1e-6;
         }
 
-        let nu = Vector6::new(-1.0, 0.0, 0.0, 0.0, 0.0, -dk);
+        let nu = Vector6::new(1.0, 0.0, 0.0, 0.0, 0.0, dk);
         let mu = Vector6::new(0.0, 0.0, 0.0, 0.0, ck * d1_prime - dk_prime, -sk * d1_prime);
         let rel = relative_pose_from_sin_cos(sk, ck, d1, dk);
         let eta = rel.inverse().adjoint() * xi1;
@@ -703,7 +703,7 @@ impl SectionSolver {
             let adjoint = gk1.adjoint();
             let adjoint_transpose = adjoint.transpose();
             let eta = adjoint * node.xi1;
-            let nu = Vector6::new(-1.0, 0.0, 0.0, 0.0, 0.0, -node.dk);
+            let nu = Vector6::new(1.0, 0.0, 0.0, 0.0, 0.0, node.dk);
             let ad_eta_nu = ad_mul(&eta, &nu);
             let dh_dxi = Vector6::new(0.0, -node.dk * sk, -(node.d1 + node.dk * ck), 0.0, 0.0, 0.0);
             let dmu_dtheta =
@@ -1300,7 +1300,7 @@ mod tests {
             solver.tubes.follower.centroid_offset_derivative(xk) * solver.settings.centroid_scale;
         let rel = relative_pose_from_sin_cos(sk, ck, sample.d1, dk);
         let eta = rel.inverse().adjoint() * xi1;
-        let nu = Vector6::new(-1.0, 0.0, 0.0, 0.0, 0.0, -dk);
+        let nu = Vector6::new(1.0, 0.0, 0.0, 0.0, 0.0, dk);
         let mu = Vector6::new(
             0.0,
             0.0,
