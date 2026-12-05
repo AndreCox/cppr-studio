@@ -149,15 +149,18 @@ describe('Cosserat bridge', () => {
     const mixed = PRINTED_DEMO();
     mixed.segments[0] = {
       ...mixed.segments[0],
+      safetyFactor: 1,
       outerTube: { ...mixed.segments[0].outerTube, materialId: 'nylon910' },
       innerTube: { ...mixed.segments[0].innerTube, materialId: 'petg' },
     };
     const mixedRes = designProject(mixed);
-    const { request } = buildCosseratRequest(mixed, mixedRes, {
+    expect(mixedRes.segments[0].ok).toBe(true);
+    const { request, segmentIds } = buildCosseratRequest(mixed, mixedRes, {
       fraction: 1,
       gravityEnabled: false,
       planar: true,
     });
+    expect(segmentIds[0]).toBe(mixed.segments[0].id);
     const req = request as { sections: SectionRequest[] };
     const sec = req.sections[0];
     const nylon = mixed.materials.find((m) => m.id === 'nylon910')!;

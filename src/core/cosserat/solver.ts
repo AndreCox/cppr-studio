@@ -298,7 +298,7 @@ export function buildCosseratRequest(
       const n = run.notches.length;
       const notchLength = mean(run.notches.map((notch) => notch.h));
       const uncut = mean(run.notches.map((notch) => notch.c));
-      const endLength = run.notches[n - 1].c;
+      const endLength = rIdx === runs.length - 1 ? run.notches[n - 1].c : 0;
 
       const depthsOuter = run.notches.map((notch) =>
         cfg.cutType === 'radial' ? radialArcToChordDepth(notch.gOuter, rOuter) : notch.gOuter,
