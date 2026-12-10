@@ -1,5 +1,6 @@
 import { designSegment } from './segment';
 import { effectiveTransmissionPattern } from '../fab/transmission';
+import { solveActuation } from '../model/mechanics';
 import type {
   ActuationState,
   Project,
@@ -95,20 +96,39 @@ function poseAtShape(shape: { x: number; z: number; psi: number; s: number }[], 
   return shape[shape.length - 1];
 }
 
+const exactStateCache = new WeakMap<SegmentResult, Map<number, ActuationState>>();
+
 function pickState(res: SegmentResult, fraction: number): ActuationState | null {
-  if (fraction === 1 && res.designState) return res.designState;
-  if (res.sweep.length === 0) return res.designState;
-  let best = res.sweep[0];
-  let bestD = Infinity;
+  if (Math.abs(fraction - 1) <= 1e-9 && res.designState) return res.designState;
+  const targetQ = fraction * res.qDesign;
+  let best = res.sweep[0] ?? res.designState;
+  let bestD = best ? Math.abs(best.q - targetQ) : Infinity;
   for (const st of res.sweep) {
     if (!st.converged) continue;
-    const d = Math.abs(st.q - fraction * res.qDesign);
+    const d = Math.abs(st.q - targetQ);
     if (d < bestD) {
       bestD = d;
       best = st;
     }
   }
-  return best;
+  if (best && bestD <= 1e-6) return best;
+  if (res.notchPairs && res.notchPairs.length > 0) {
+    let cache = exactStateCache.get(res);
+    if (!cache) {
+      cache = new Map<number, ActuationState>();
+      exactStateCache.set(res, cache);
+    }
+    const key = Math.round(targetQ * 1e6);
+    const cached = cache.get(key);
+    if (cached) return cached;
+    const solved = solveActuation(res.notchPairs, targetQ, {
+      lockout: res.firstNotchLockout,
+      initial: best ?? undefined,
+    });
+    cache.set(key, solved);
+    return solved;
+  }
+  return best ?? res.designState;
 }
 
 /** Actuation state nearest the requested preview fraction. */

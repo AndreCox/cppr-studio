@@ -95,9 +95,10 @@ export function StiffnessPanel({
           />
           <Toggle
             label="Include gravity"
-            checked={gravityEnabled}
+            checked={!plan2d && gravityEnabled}
             onChange={onGravityEnabled}
-            hint="Same gravity in the baseline and loaded solve"
+            disabled={plan2d}
+            hint={plan2d ? 'Self-weight requires full 3D mode' : 'Same gravity in the baseline and loaded solve'}
           />
           <div className="callout info" style={{ marginTop: 8 }}>
             <div className="tiny">
@@ -119,7 +120,9 @@ export function StiffnessPanel({
           <div className="left-section">
             <div className="panel-title" style={{ marginBottom: 8 }}>Result</div>
             {pending && !stiffness && (
-              <div className="solver-status pending"><span className="solver-dot" /> Solving the 3D Cosserat chain…</div>
+              <div className="solver-status pending">
+                <span className="solver-dot" /> {plan2d ? 'Solving planar 2D Cosserat chain…' : 'Solving 3D Cosserat chain…'}
+              </div>
             )}
             {stiffness && (
               <>
@@ -132,15 +135,26 @@ export function StiffnessPanel({
                     <span className="u">N/mm</span>
                   </div>
                   <div className="s">
-                    {stiffness.compliance !== null ? `${stiffness.compliance.toFixed(3)} mm/N compliance` : 'Apply a force to calculate'}
+                    {stiffness.directionalCompliance !== null && Number.isFinite(stiffness.directionalCompliance)
+                      ? `${stiffness.directionalCompliance.toFixed(3)} mm/N directional compliance`
+                      : 'Apply a force to calculate'}
                   </div>
                 </div>
                 <div className="metric-grid">
                   <div className="metric"><div className="v">{mm(stiffness.displacementMagnitude)}</div><div className="l">tip displacement</div></div>
-                  <div className="metric"><div className="v">{stiffness.overallStiffness !== null ? `${stiffness.overallStiffness.toFixed(3)} N/mm` : '—'}</div><div className="l">|F| / |Δ|</div></div>
+                  <div className="metric"><div className="v">{stiffness.overallStiffness !== null ? `${stiffness.overallStiffness.toFixed(3)} N/mm` : '—'}</div><div className="l">|F_eff| / |Δ|</div></div>
                   <div className="metric"><div className="v">{stiffness.deflectionAngleDeg.toFixed(1)}°</div><div className="l">force / deflection</div></div>
                   <div className="metric"><div className="v">{stiffness.tipRotationDeg.toFixed(2)}°</div><div className="l">tip rotation</div></div>
-                  <div className="metric"><div className="v">{n(stiffness.force.magnitude)}</div><div className="l">tip force</div></div>
+                  <div className="metric">
+                    <div className="v">
+                      {n(Math.hypot(...stiffness.forceVector))}
+                    </div>
+                    <div className="l">
+                      {plan2d && Math.abs(Math.hypot(...stiffness.forceVector) - stiffness.force.magnitude) > 1e-3
+                        ? `applied (req ${stiffness.force.magnitude.toFixed(2)} N)`
+                        : 'applied force'}
+                    </div>
+                  </div>
                   <div className="metric"><div className="v">{dirLabel(force.azimuthDeg, force.elevationDeg)}</div><div className="l">direction</div></div>
                 </div>
                 <div className="stiffness-components">
@@ -152,8 +166,9 @@ export function StiffnessPanel({
                   <Icon name="info" className="sm" />
                   <span>
                     Secant stiffness at this force, direction and pose. Reduce the force to approach the linear tangent stiffness.
-                    The full 3D Cosserat chain includes the current actuation and gravity; contact/friction and manufacturing
-                    tolerances are not modelled.
+                    {plan2d
+                      ? ' Planar 2D projects force onto the bending plane and omits self-weight.'
+                      : ' Full 3D includes optional self-weight.'} Contact/friction and manufacturing tolerances are not modelled.
                   </span>
                 </div>
                 {stiffness && force.magnitude > 1e-9 && stiffness.forceUnit.every((v) => Math.abs(v) < 1e-6) && (

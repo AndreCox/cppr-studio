@@ -8,7 +8,9 @@ pub mod config;
 pub mod robot;
 
 use backend::cosserat::CosseratBackend;
-use backend::{KinematicsBackend, Material, ModuleDesign, RobotDesign, RollDesign, SectionDesign};
+use backend::{
+    CutType, KinematicsBackend, Material, ModuleDesign, RobotDesign, RollDesign, SectionDesign,
+};
 use config::Config;
 use robot::BasePose;
 use serde::{Deserialize, Serialize};
@@ -39,6 +41,10 @@ struct SectionInput {
     /// Roll applied at the base of this section before it bends, degrees.
     roll_before_deg: f64,
     material: MaterialInput,
+    #[serde(default)]
+    inner_material: Option<MaterialInput>,
+    #[serde(default)]
+    cut_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,6 +120,16 @@ pub fn solve_chain(input_json: &str) -> Result<String, JsValue> {
             density_kg_m3: section.material.density_kg_m3,
         };
         let mut design = SectionDesign::new(config, material);
+        design.inner_material = section.inner_material.as_ref().map(|inner| Material {
+            youngs_modulus_pa: inner.youngs_modulus_pa,
+            poisson_ratio: inner.poisson_ratio,
+            density_kg_m3: inner.density_kg_m3,
+        });
+        design.cut_type = section
+            .cut_type
+            .as_deref()
+            .map(CutType::parse)
+            .unwrap_or(CutType::Chord);
         design.q = section.push_pull_mm;
         if section.notch_depths_outer_mm.len() == section.notch_count {
             design.notch_depths_outer_mm = Some(section.notch_depths_outer_mm.clone());

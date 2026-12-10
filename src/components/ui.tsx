@@ -148,11 +148,13 @@ export function Chip({ children, tone = 'gray', icon }: { children: React.ReactN
   );
 }
 
-export function Tooltip({ text, children }: { text: string; children: React.ReactNode }) {
+export function Tooltip({ text, children, label = 'Show field help' }: { text: string; children: React.ReactNode; label?: string }) {
   const [open, setOpen] = useState(false);
+  const [pinned, setPinned] = useState(false);
   const [pos, setPos] = useState<{ left: number; top: number } | null>(null);
   const hostRef = useRef<HTMLSpanElement>(null);
   const tipRef = useRef<HTMLSpanElement>(null);
+  const hoverTimer = useRef<number | null>(null);
 
   useLayoutEffect(() => {
     if (!open) {
@@ -166,8 +168,6 @@ export function Tooltip({ text, children }: { text: string; children: React.Reac
     const tr = tip.getBoundingClientRect();
     const margin = 8;
     const gap = 10;
-    // Keep the popover over the canvas rather than over an input. If the field
-    // lives in a sidebar, anchor to the outside edge of that sidebar.
     const panel = host.closest('.sidebar') as HTMLElement | null;
     let left: number;
     let top: number;
@@ -190,20 +190,26 @@ export function Tooltip({ text, children }: { text: string; children: React.Reac
   }, [open]);
 
   useEffect(() => {
+    return () => {
+      if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
+    };
+  }, []);
+
+  useEffect(() => {
     if (!open) return;
-    const close = () => setOpen(false);
+    const close = () => { setOpen(false); setPinned(false); };
     const onPointer = (e: PointerEvent) => {
       const target = e.target as Node;
       if (hostRef.current?.contains(target) || tipRef.current?.contains(target)) return;
-      setOpen(false);
+      close();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') close();
     };
     const onFocus = (e: FocusEvent) => {
       const target = e.target as Node;
       if (hostRef.current?.contains(target) || tipRef.current?.contains(target)) return;
-      setOpen(false);
+      close();
     };
     document.addEventListener('pointerdown', onPointer, true);
     document.addEventListener('keydown', onKey);
@@ -219,17 +225,39 @@ export function Tooltip({ text, children }: { text: string; children: React.Reac
     };
   }, [open]);
 
+  const scheduleHoverOpen = () => {
+    if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
+    hoverTimer.current = window.setTimeout(() => setOpen(true), 120);
+  };
+  const scheduleHoverClose = () => {
+    if (hoverTimer.current) window.clearTimeout(hoverTimer.current);
+    if (!pinned) {
+      hoverTimer.current = window.setTimeout(() => setOpen(false), 90);
+    }
+  };
+
   return (
-    <span className="tooltip-host" ref={hostRef}>
+    <span
+      className="tooltip-host"
+      ref={hostRef}
+      onMouseEnter={scheduleHoverOpen}
+      onMouseLeave={scheduleHoverClose}
+    >
       <button
         type="button"
         className="tooltip-trigger"
-        aria-label="Show field help"
+        aria-label={label}
         aria-expanded={open}
+        onFocus={() => setOpen(true)}
+        onBlur={() => { if (!pinned) setOpen(false); }}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          setOpen((o) => !o);
+          setPinned((p) => {
+            const next = !p;
+            setOpen(next);
+            return next;
+          });
         }}
       >
         {children}
@@ -239,6 +267,8 @@ export function Tooltip({ text, children }: { text: string; children: React.Reac
           ref={tipRef}
           className="tooltip"
           role="tooltip"
+          onMouseEnter={() => { if (hoverTimer.current) window.clearTimeout(hoverTimer.current); }}
+          onMouseLeave={scheduleHoverClose}
           style={pos
             ? { left: pos.left, top: pos.top }
             : { left: -9999, top: -9999, visibility: 'hidden' }}
@@ -330,10 +360,10 @@ export function NumberField({
         </span>
         {hint !== undefined && <span className="hint">{hint}</span>}
       </div>
-      <div className="input-wrap">
+      <div className={`num-box ${disabled ? 'disabled' : ''} ${invalid && focused ? 'err' : ''}`}>
         <input
           id={id}
-          className={`input ${unit ? 'with-unit' : ''} ${invalid && focused ? 'err' : ''}`}
+          className="num-input"
           type="number"
           inputMode="decimal"
           value={text}
@@ -353,9 +383,14 @@ export function NumberField({
           }}
           onKeyDown={(e) => {
             if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+            if (e.key === 'Escape') {
+              setText(Number.isFinite(value) ? value.toFixed(precision) : '');
+              setFocused(false);
+              (e.target as HTMLInputElement).blur();
+            }
           }}
         />
-        {unit && <span className="input-unit">{unit}</span>}
+        {unit && <span className="num-unit">{unit}</span>}
       </div>
     </div>
   );
@@ -529,11 +564,15 @@ export function Modal({
   title: string; subtitle?: string; children: React.ReactNode; footer?: React.ReactNode; onClose: () => void; narrow?: boolean;
 }) {
   useEffect(() => {
+    const prev = document.activeElement as HTMLElement | null;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') onClose();
     };
     window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('keydown', onKey);
+      prev?.focus?.();
+    };
   }, [onClose]);
   return (
     <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>

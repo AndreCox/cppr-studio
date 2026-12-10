@@ -185,9 +185,9 @@ export function tubesToStep(parts: StepTube[], fileName: string, productName = f
     // Inner cylinder: inward normal, shared edges reversed relative to the annuli.
     const innerLoop = loop([
       oriented(edgeInnerBottom, false),
-      oriented(seamInner, false),
-      oriented(edgeInnerTop, true),
       oriented(seamInner, true),
+      oriented(edgeInnerTop, true),
+      oriented(seamInner, false),
     ]);
     const innerFace = face(surfInner, innerLoop, [], false);
 

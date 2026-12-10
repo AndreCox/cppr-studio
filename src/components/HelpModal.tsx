@@ -1,133 +1,134 @@
-import { Icon, Modal } from './ui';
+import { useState } from 'react';
+import { Icon, Modal, Segmented } from './ui';
+
+type HelpTab = 'workflow' | 'model' | 'fabrication' | 'shortcuts';
 
 export function HelpModal({ onClose }: { onClose: () => void }) {
+  const [tab, setTab] = useState<HelpTab>('workflow');
+
   return (
     <Modal
-      title="Designing a concentric push–pull robot"
-      subtitle="A short guide to the model, the workflow, and the fabrication assumptions."
+      title="CPPR Studio Engineering Reference"
+      subtitle="Concentric push–pull robot mechanics, solver architecture, and CAD/CAM fabrication pipeline."
       onClose={onClose}
-      footer={<button type="button" className="btn primary" onClick={onClose}>Start designing</button>}
+      footer={<button type="button" className="btn primary" onClick={onClose}>Close</button>}
     >
-      <div className="help-grid">
-        <div>
-          <h3>What is a CPPR?</h3>
-          <p>
-            A CPPR segment is two concentric tubes with asymmetric notches cut into opposite sides and their tips bonded together.
-            Sliding one tube relative to the other changes the curvature at every notch. Varying the notch depth along the tube
-            produces a variable-curvature planar shape. Nesting several pairs gives an independently actuated multi-section robot.
-          </p>
-          <h3>The workflow</h3>
-          <ul>
-            <li><b>1. Pick tube stock &amp; material.</b> Set the outer tube, the inner tube, the radial clearance and the cut profile.</li>
-            <li><b>2. Describe the shape.</b> Choose a curvature profile and a peak bend radius. The active length and β set the notch density.</li>
-            <li><b>3. Let the solver size the notches.</b> Each notch is made as stiff as possible without exceeding the strain limit, with the inner and outer flexural rigidities matched.</li>
-            <li><b>4. Review the checks.</b> Strain utilisation, depth caps, buckling, shape fit, clearance and the achievable curvature envelope.</li>
-            <li><b>5. Fabricate.</b> Export tip-only or complete-tube STLs, unrolled laser patterns, a build plate for all tubes, or the everything ZIP (all files, both plates, report and schedule).</li>
-          </ul>
-          <h3>Transmission sections</h3>
-          <p>
-            Both tubes of a pair run from the base to the tip. The proximal, un-notched part of each is its transmission: the
-            outer tube's is the sheath/handle, the inner tube's is the sliding shaft. They are not extra tubes, and the active bending section is always the notched distal tip. Pattern both only
-            when the pair must flex — through a curved endoscope channel or through a proximal bending section (as a distal pair
-            does). A proximal pair used as a hand-held handle can keep both transmissions solid. The outer and inner patterns are
-            set independently, and the inner tube can have a solid proximal handle extension for hand actuation; align the distal
-            tips when assembling. A solid proximal extension can be added to the outer and/or inner tube and joined to the
-            after the transmission as a <b>solid proximal end section</b>; it is part of the same complete tube and laser pattern, with
-            no separate coupler part.
-          </p>
-          <h3>Tip cross-pin</h3>
-          <p>
-            A short straight collar can be added to both tube tips with a diametric cross-hole (openings 180° apart). A 1.75 mm
-            filament pin inserted through the assembled holes locks the inner and outer tips together; trim or melt the ends. Enable it
-            on the final (distal-most) segment; the extension length, hole diameter, hole distance from the tip and clocking angle are
-            adjustable. The extension and holes are included in both the printed STLs and the laser patterns.
-          </p>
-          <h3>3D robot view</h3>
-          <p>
-            The 3D robot view renders the actual notched tube meshes, including transmission slots and notch cuts, deformed into the final
-            assembled configuration. A distal pair's transmission is routed back through the upstream assembled path, so it bends inside the
-            proximal section. It uses environment lighting, soft contact shadows and PBR tube materials; the selected pair stays solid and the other pairs are
-            ghosted. Only the accurate tube meshes are shown; the grid and axes are display helpers that can be toggled off. Use the <b>Iso</b>,
-            <b>Front</b>, <b>Side</b> and <b>Top</b> presets to inspect the pose; toggle the grid and axes from the same bar.
-          </p>
-          <h3>Tip stiffness</h3>
-          <p>
-            The <b>Tip stiffness</b> view applies an adjustable point force at the distal tip and solves the assembled Cosserat chain twice:
-            unloaded and loaded. The tip displacement is their difference; the panel reports directional secant stiffness F/(Δ·n),
-            compliance, force/deflection angle and tip rotation. Planar 2D projects the force into the base X–Z bending plane; use full 3D
-            for out-of-plane loads. Reduce the force to approach the linear tangent stiffness.
-          </p>
-          <h3>Fabrication and STEP</h3>
-          <p>
-            The Fabricate view exports the complete tubes as a smooth cylindrical AP214 STEP for SolidWorks assembly. Each part is a separate solid
-            body in print orientation with millimetre units; per-part files are smaller, while <b>All parts STEP</b> is one multibody file.
-            The STEP is a clean cylindrical B-rep with notches, transmission slots and tip holes omitted; use the STL for the detailed fabrication geometry.
-          </p>
-          <h3>Cosserat (accurate) bending</h3>
-          <p>
-            The right rail has a <b>Bending model</b> section (visible in every view) and the <b>3D robot</b> context bar shows the live solver status. <b>Analytic</b> is the fast design model used while sizing notches.
-            <b>Cosserat</b> runs a nonlinear Cosserat rod solve over the designed notch depths and push/pull; the solver is compiled to
-            WebAssembly, loaded on demand, and reports convergence, iterations, solve time and residual. <b>Planar (2D)</b> is the
-            recommended mode for these planar notch schedules; turn it off for the full 3D rod model with optional gravity (slower,
-            and it may return a best-effort shape if it cannot converge). The rod model uses the outer-tube material for both tubes and
-            averages the notch length/spacing because the design's notches vary slightly.
-          </p>
-          <h3>Compare models</h3>
-          <p>
-            The <b>Compare models</b> tab overlays the target centreline, the analytic notch model, the Cosserat planar solution and the
-            on-demand full 3D solution for the selected segment. The table reports tip error, RMS (normalized by active length), out-of-plane
-            deflection, iterations, time and convergence, and highlights the closest model. The target and analytic curves follow the actuation
-            slider; the full 3D solve is computed only when you press the button because it is slower. The comparison solves the selected
-            section on its own; the <b>3D robot</b> view solves the assembled chain. A <b>Paper fD 1.27</b> toggle applies the paper's
-            printed-prototype centroid calibration.
-          </p>
-          <h3>Live STL preview</h3>
-          <p>
-            The <b>STL preview</b> tab renders the actual printable tube meshes and updates as you edit. It shows the outer and inner
-            tubes exploded (inner above outer, distal tips aligned), with handle, solid/flex transmission and active notches in
-            different colors. Use it to check transmission length, slots and the active section before exporting.
-          </p>
-          <h3>Keyboard shortcuts</h3>
-          <p><span className="kbd">Ctrl</span> + <span className="kbd">Z</span> undo · <span className="kbd">Ctrl</span> + <span className="kbd">Shift</span> + <span className="kbd">Z</span> redo · <span className="kbd">Esc</span> close dialogs</p>
-        </div>
-        <div>
-          <h3>Model at a glance</h3>
-          <div className="formula">
-            γ̄ = neutral-axis offset of the notched section<br />
-            κ_o = κ / (1 − γ_o κ),  κ_i = κ / (1 − γ_i κ)<br />
-            τ d = E_o I_o κ_o + E_i I_i κ_i<br />
-            q = Σ d_j h_j κ_o,j<br />
-            ε = κ_o (R − γ̄_o)  and  κ_o (x_cut + γ̄_o)
-          </div>
-          <p style={{ marginTop: 8 }}>
-            The notch design solves <code>α_j = d_j/(E_oI_o,j + E_iI_i,j)</code> with <code>α_j ∝ κ_j</code> and{' '}
-            <code>E_oI_o,j = E_iI_i,j</code>, subject to the maximum notch strain equalling the allowable strain. This is the
-            maximum-stiffness procedure from Oliver-Butler et al. (2022).
-          </p>
-          <h3>Practical guidance</h3>
-          <ul>
-            <li>Keep β near 0.5. Below ~0.35 the notch lengths make buckling more likely; above ~0.65 the arc approximation of the shape degrades.</li>
-            <li>Keep the straight spacing c at least the outer radius. More notches give a better shape fit and shorter, stronger hinges.</li>
-            <li>Deep notches (over 50% of OD) are normal. Check the minimum backbone against your printer or laser kerf.</li>
-            <li>Printed plastics need more radial clearance (0.3–0.6 mm) than metal hypotube (0.05–0.2 mm). Print tubes horizontally, layers along the axis.</li>
-            <li>Friction grows with normal force at high curvature. Deburr edges, use lubricious materials, and validate the actuation force.</li>
-          </ul>
-          <h3>What the model does not include</h3>
-          <p>
-            The notch-design model is planar and is assembled from planar sections with a roll angle. The Cosserat card can evaluate the
-            designed geometry with a rod model (planar by default, full 3D optional), but it still omits friction, clearance take-up,
-            notch contact, manufacturing tolerances and external loads. Always prototype before clinical or safety-critical use.
-          </p>
-          <h3>References</h3>
-          <p style={{ fontSize: 10.5 }}>
-            K. Oliver-Butler, J. A. Childs, A. Daniel, D. C. Rucker, “Concentric Push–Pull Robots: Planar Modeling and Design,”
-            <i> IEEE T-RO</i> 38(2), 2022.<br />
-            K. T. Dang et al., “Design of Transmission Tubes for Surgical Concentric Push-Pull Robots,” <i>ISMR</i>, 2024.
-          </p>
-        </div>
+      <div style={{ marginBottom: 14 }}>
+        <Segmented
+          value={tab}
+          onChange={setTab}
+          options={[
+            { value: 'workflow', label: 'Workflow' },
+            { value: 'model', label: 'Mechanics & Cosserat' },
+            { value: 'fabrication', label: 'CAD / STEP / Laser' },
+            { value: 'shortcuts', label: 'Shortcuts' },
+          ]}
+        />
       </div>
-      <div className="callout info" style={{ marginTop: 8 }}>
-        <div className="flex gap6"><Icon name="info" className="sm" /> New here? Load the “Two-segment printed robot” example from the Examples menu and drag the actuation slider to see the model in motion.</div>
+
+      {tab === 'workflow' && (
+        <div className="help-grid">
+          <div>
+            <h3>What is a CPPR?</h3>
+            <p>
+              A CPPR segment pairs two concentric tubes with asymmetric notches cut on opposite sides and tips locked together.
+              Pulling or pushing the inner tube relative to the outer sheath creates an internal bending moment proportional to
+              the neutral-axis offset <code>d = γ̄_o − γ̄_i</code>. Varying notch depth produces programmable planar curves.
+            </p>
+            <h3>Workspaces</h3>
+            <ul>
+              <li><b>Design:</b> Interactive 2D target/waypoint editor, 3D assembly viewport (with Analytic or Cosserat physics HUD), and mid-notch cross-section visualizer.</li>
+              <li><b>Analyze:</b> Tip secant stiffness under 2D/3D point loads and cross-model centerline validation (Target vs Analytic vs Cosserat 2D/3D).</li>
+              <li><b>Manufacture:</b> Live 3D exploded printable tube inspector, 1:1 unrolled laser patterns, and binary STL / AP214 B-Rep STEP exporters.</li>
+            </ul>
+          </div>
+          <div>
+            <h3>Practical Design Rules</h3>
+            <ul>
+              <li>Keep rigid spacer fraction β near 0.45–0.65. Too low increases Euler buckling risk; too high coarsens spline fit.</li>
+              <li>Maintain diametric clearance 0.3–0.6 mm for FDM/SLA polymers or 0.05–0.2 mm for laser-cut metal hypotubes.</li>
+              <li>Enable the tip cross-pin collar on the distal-most segment to pin outer and inner tips mechanically with 1.75 mm filament or wire.</li>
+              <li>Use independent Outer and Inner materials when pairing stiff metal shafts with compliant outer sheaths, or vice versa.</li>
+            </ul>
+          </div>
+        </div>
+      )}
+
+      {tab === 'model' && (
+        <div className="help-grid">
+          <div>
+            <h3>Oliver–Butler Sizing Model</h3>
+            <div className="formula">
+              γ̄ = neutral-axis offset of notched section<br />
+              κ_o = κ / (1 − γ_o κ),  κ_i = κ / (1 − γ_i κ)<br />
+              τ d = E_o I_o κ_o + E_i I_i κ_i<br />
+              q = Σ d_j h_j κ_o,j<br />
+              ε = κ_o (R − γ̄_o)  and  κ_o (x_cut + γ̄_o)
+            </div>
+            <p style={{ marginTop: 8 }}>
+              The inverse design maximizes stiffness subject to the allowable recoverable strain across outer and inner tubes,
+              matching <code>E_o I_o,j ≈ E_i I_i,j</code> iteratively before solving exact forward kinematics with analytical Jacobians.
+            </p>
+          </div>
+          <div>
+            <h3>Cosserat Rod Solver (WASM)</h3>
+            <p>
+              Compiled to Rust/WebAssembly, the nonlinear Cosserat rod solver integrates coupled dual-tube kinematics with per-tube
+              material properties (<code>E_o</code>, <code>E_i</code>, density) and exact cut geometry (<code>chord</code> or <code>radial</code>).
+            </p>
+            <p>
+              <b>Cosserat 2D</b> isolates the nominal bending plane (fast preview), whereas <b>Cosserat 3D</b> captures multi-segment
+              out-of-plane torsion, spatial tip loads, and optional self-weight gravity. Unmodeled effects: wall friction, radial clearance play,
+              and physical notch contact.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {tab === 'fabrication' && (
+        <div className="help-grid">
+          <div>
+            <h3>Analytical AP214 B-Rep STEP</h3>
+            <p>
+              STEP export uses OpenCascade (WebAssembly) to generate true analytical B-Rep solids in millimeter units: chord notch boxes,
+              radial cylinder sectors, exact transmission slot arcs, and cylindrical cross-pin bores—with zero voxel discretization.
+              Multibody <b>All parts STEP</b> aligns all distal tips cleanly.
+            </p>
+            <h3>Printable STL & Cross-Pin Mesh</h3>
+            <p>
+              STL tubes use analytical O-grid cross-pin hole topology and exact adaptive transmission cut angles cleanly without coarse angular snapping.
+            </p>
+          </div>
+          <div>
+            <h3>1:1 Laser Patterns (SVG / DXF)</h3>
+            <p>
+              Exports true unwrapped circumference strips starting after proximal solid extensions. Circular cross-pin bores are mapped
+              as exact cylinder-cylinder intersection curves wrapped across the tube seam cleanly into AC1015 <code>LWPOLYLINE</code> entities.
+              Use <b>Radial</b> cuts for 3-axis rotary laser cutters.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {tab === 'shortcuts' && (
+        <div>
+          <h3>Keyboard & Canvas Controls</h3>
+          <ul>
+            <li><span className="kbd">Ctrl/⌘</span> + <span className="kbd">Z</span> — Undo design edit or waypoint drag</li>
+            <li><span className="kbd">Ctrl/⌘</span> + <span className="kbd">Shift</span> + <span className="kbd">Z</span> — Redo</li>
+            <li><span className="kbd">?</span> — Toggle this Engineering Reference dialog</li>
+            <li><span className="kbd">Esc</span> — Close open modals or revert inline number entry</li>
+            <li><b>2D Shape canvas:</b> Drag empty space to pan · Scroll to zoom toward cursor · Double-click canvas to fit view · Drag blue waypoint handles when in Custom Waypoints mode.</li>
+            <li><b>3D Viewports:</b> Left-drag to orbit · Right-drag to pan · Scroll to zoom.</li>
+          </ul>
+        </div>
+      )}
+
+      <div className="callout info" style={{ marginTop: 12 }}>
+        <div className="flex gap6">
+          <Icon name="info" className="sm" />
+          Load an example via <b>File → Load Example…</b> and drag the <b>Stroke</b> bar in Design to inspect bending, strain, and 3D actuation.
+        </div>
       </div>
     </Modal>
   );

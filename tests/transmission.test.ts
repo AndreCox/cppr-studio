@@ -111,9 +111,10 @@ describe('printable transmission mesh', () => {
   it('is watertight with the transmission slots', () => {
     const full = buildSegmentTubes(cfg, res, { includeTransmission: true });
     const mesh = full.outer.mesh;
-    const edges = new Map<string, number>();
+    const directed = new Map<string, number>();
+    const undirected = new Set<string>();
+    const q = mesh.positions;
     const key = (i: number) => {
-      const q = mesh.positions;
       return `${q[i * 3].toFixed(4)},${q[i * 3 + 1].toFixed(4)},${q[i * 3 + 2].toFixed(4)}`;
     };
     for (let t = 0; t < mesh.triangles.length; t += 3) {
@@ -121,12 +122,15 @@ describe('printable transmission mesh', () => {
       for (let e = 0; e < 3; e++) {
         const a = k[e];
         const b = k[(e + 1) % 3];
-        const ek = a < b ? `${a}|${b}` : `${b}|${a}`;
-        edges.set(ek, (edges.get(ek) ?? 0) + 1);
+        directed.set(`${a}->${b}`, (directed.get(`${a}->${b}`) ?? 0) + 1);
+        undirected.add(a < b ? `${a}|${b}` : `${b}|${a}`);
       }
     }
     let open = 0;
-    for (const c of edges.values()) if (c !== 2) open++;
+    for (const ek of undirected) {
+      const [a, b] = ek.split('|');
+      if ((directed.get(`${a}->${b}`) ?? 0) !== 1 || (directed.get(`${b}->${a}`) ?? 0) !== 1) open++;
+    }
     expect(open).toBe(0);
     expect(mesh.volume).toBeGreaterThan(0);
   });
@@ -198,5 +202,40 @@ describe('per-tube transmission patterns', () => {
     const distalSolid = { ...PRINTED_DEMO().segments[1], transmission: { ...PRINTED_DEMO().segments[1].transmission, pattern: 'solid' as const, innerPattern: 'same' as const } };
     const result = designProject({ ...PRINTED_DEMO(), segments: [PRINTED_DEMO().segments[0], distalSolid] });
     expect(result.warnings.join(' ')).toMatch(/distal.*solid|solid transmission/i);
+  });
+
+  it('checks auto gap feasibility, pitch < 1.02*kerf, axial rib minFeature, and non-4 brickwork', () => {
+    const seg = makeSegment();
+    const tight = {
+      ...seg,
+      transmission: {
+        ...seg.transmission,
+        pattern: 'discrete' as const,
+        gap: 0,
+        maxCurvature: 0.5, // far exceeds achievable curvature -> gap = 0 infeasible warning
+        pitch: 0.4,
+        kerf: 0.395, // pitch < 1.02 * kerf
+      },
+    };
+    const dTight = transmissionDesign(tight, 'outer');
+    expect(dTight.notes.some((n) => /limits achievable curvature|below the requested/i.test(n))).toBe(true);
+    expect(dTight.meta.achievableCurvature).toBeLessThan(tight.transmission.maxCurvature);
+    expect(dTight.notes.some((n) => /pitch/i.test(n))).toBe(true);
+    expect(dTight.meta.minFeature).toBeCloseTo(dTight.meta.pitch - dTight.meta.kerf, 5);
+
+    const brick6 = {
+      ...seg,
+      transmission: {
+        ...seg.transmission,
+        pattern: 'brickwork' as const,
+        cutsPerRev: 6,
+        pitch: 0.5,
+        kerf: 0.1,
+        overlapDeg: 10,
+      },
+    };
+    const dBrick = transmissionDesign(brick6, 'outer');
+    expect(dBrick.meta.slotsPerRev).toBe(6);
+    expect(dBrick.meta.minFeature).toBeGreaterThan(0);
   });
 });

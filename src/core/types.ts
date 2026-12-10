@@ -265,6 +265,9 @@ export interface SegmentResult {
   designState: ActuationState | null;
   /** Actuation sweep for previews */
   sweep: ActuationState[];
+  /** Designed notch pairs for on-demand forward kinematics solves */
+  notchPairs?: import('./model/mechanics').NotchPair[];
+  firstNotchLockout?: boolean;
   qDesign: number;
   tauDesign: number;
   /** RMS shape error at the design state, normalised by active length */

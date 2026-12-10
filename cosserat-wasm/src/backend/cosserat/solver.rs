@@ -341,7 +341,8 @@ impl SectionSolver {
             .sum::<f64>()
             .sqrt();
         let delta_a_m = self.tubes.length_m - nodes[0].xk;
-        let base_reaction = lambda1[0];
+        let rel_base = nodes[0].g1.inverse().compose(&nodes[0].gk);
+        let base_reaction = lambda1[0] - rel_base.wrench_from_child(&lambdak[0]);
         let leader_tip = nodes[nodes.len() - 1].g1;
         let follower_tip = nodes[nodes.len() - 1].gk;
 
@@ -431,9 +432,8 @@ impl SectionSolver {
             nodes[index].gk = nodes[index + 1].gk.compose(&Pose::exp(&integrated, 1.0));
         }
 
-        // Fill follower fields, including the rest twist at the rest label.
+        // Fill follower fields, including the rest twist at the current material label `xk`.
         for (index, node) in nodes.iter_mut().enumerate() {
-            let s = self.s_nodes[index];
             let sample = &self.leader_samples[2 * index];
             let xk = node.xk;
             let (h, xik) = self.follower_rhs_sample(sample, xk, q);
@@ -442,16 +442,6 @@ impl SectionSolver {
             let dk = cs.centroid_offset_m * self.settings.centroid_scale;
             let dk_prime =
                 self.tubes.follower.centroid_offset_derivative(xk) * self.settings.centroid_scale;
-            let d1_prime = node.d1_prime;
-
-            let xk_rest = (self.tubes.length_m - s).clamp(0.0, self.tubes.length_m);
-            let cs_rest = self.tubes.follower.section_at(xk_rest);
-            let dk_rest = cs_rest.centroid_offset_m * self.settings.centroid_scale;
-            let dk_rest_prime = self.tubes.follower.centroid_offset_derivative(xk_rest)
-                * self.settings.centroid_scale;
-            let rel_rest = relative_pose(0.0, node.d1, dk_rest);
-            let eta_rest = rel_rest.inverse().adjoint() * node.xi1_rest;
-            let mu_rest = Vector6::new(0.0, 0.0, 0.0, 0.0, d1_prime - dk_rest_prime, 0.0);
 
             node.xik = xik;
             node.h = h;
@@ -461,7 +451,7 @@ impl SectionSolver {
             node.dk_prime = dk_prime;
             node.csk = cs;
             node.hk = self.tubes.follower.hooke_diagonal(xk);
-            node.xik_rest = -(eta_rest + mu_rest);
+            node.xik_rest = Vector6::new(0.0, 0.0, 0.0, 1.0, dk_prime, 0.0);
         }
 
         nodes
@@ -543,12 +533,12 @@ impl SectionSolver {
         let (sk, ck) = theta.sin_cos();
 
         let mut h = -(1.0 + d1 * xi1[2] + dk * (ck * xi1[2] + sk * xi1[1]));
-        if h.abs() < 1e-6 {
+        if h > -1e-6 {
             h = -1e-6;
         }
 
         let nu = Vector6::new(1.0, 0.0, 0.0, 0.0, 0.0, dk);
-        let mu = Vector6::new(0.0, 0.0, 0.0, 0.0, ck * d1_prime - dk_prime, -sk * d1_prime);
+        let mu = Vector6::new(0.0, 0.0, 0.0, 0.0, ck * d1_prime + h * dk_prime, -sk * d1_prime);
         let rel = relative_pose_from_sin_cos(sk, ck, d1, dk);
         let eta = rel.inverse().adjoint() * xi1;
         let xi_k = (eta + nu * dtheta_ds + mu) / h;
@@ -628,7 +618,7 @@ impl SectionSolver {
         let rel_tip = relative_pose(nodes[tip].theta, nodes[tip].d1, nodes[tip].dk);
         let follower_tip_in_leader = rel_tip.wrench_from_child(&lambdak[tip]);
         let tip_rotation = Pose::new(nodes[tip].g1.rotation, Vector3::zeros());
-        let external_tip = tip_rotation.wrench_from_child(tip_wrench_world);
+        let external_tip = tip_rotation.inverse().wrench_from_child(tip_wrench_world);
         lambda1[tip] = follower_tip_in_leader + external_tip;
 
         // Leader: distal tip -> base.
@@ -717,12 +707,15 @@ impl SectionSolver {
 
             let internal1 = -apply_hooke(&node.h1, &(node.xi1 - node.xi1_rest));
             let internalk = -apply_hooke(&node.hk, &(node.xik - node.xik_rest));
+            // `mu` contains `+h * dk_prime * e_y`, so `dk_prime` cancels `1/h` and
+            // does not vary with `h(q)`.
+            let xik_h = node.xik - Vector6::new(0.0, 0.0, 0.0, 0.0, node.dk_prime, 0.0);
 
             for (bracket_field, wrench_field, out) in [
                 (&internal1, &internalk, &mut q_internal),
                 (&lambda1[index], &lambdak[index], &mut q_external),
             ] {
-                let xi_dot_lambda = node.xik.dot(wrench_field);
+                let xi_dot_lambda = xik_h.dot(wrench_field);
                 let mut bracket = *bracket_field;
                 bracket -= adjoint_transpose * wrench_field - dh_dxi * xi_dot_lambda;
 
@@ -821,14 +814,10 @@ impl SectionSolver {
                     gravity_world,
                 );
                 if candidate_eval.residual_norm < evaluation.residual_norm {
-                    let improvement = evaluation.residual_norm - candidate_eval.residual_norm;
                     q = candidate;
                     evaluation = candidate_eval;
                     damping = (damping * 0.3).max(1e-12);
                     accepted = true;
-                    if improvement < 1e-14 {
-                        break;
-                    }
                     break;
                 }
                 damping = (damping * 10.0).min(1e12);
@@ -1306,11 +1295,41 @@ mod tests {
             0.0,
             0.0,
             0.0,
-            ck * sample.d1_prime - dk_prime,
+            ck * sample.d1_prime + h * dk_prime,
             -sk * sample.d1_prime,
         );
         let expected_h_xik = eta + nu * dtheta_ds + mu;
         assert!((h * xik - expected_h_xik).norm() < 1e-12);
+    }
+
+    #[test]
+    fn tapered_follower_has_zero_shear_strain_at_rest() {
+        let mut design = SectionDesign::new(r1_config(), Material::PLA);
+        design.notch_depths_outer_mm = Some(vec![1.0; 15]);
+        design.notch_depths_inner_mm = Some((0..15).map(|i| 0.5 + 0.15 * i as f64).collect());
+        let tubes = SectionTubes::from_design(&design);
+        let solver = SectionSolver::new(
+            tubes,
+            SolverSettings {
+                planar: true,
+                curvature_modes: 5,
+                ..Default::default()
+            },
+        );
+        let zero = solver.evaluate(
+            &Pose::identity(),
+            &solver.zero_coefficients(),
+            0.0,
+            &zero_wrench(),
+            &no_gravity(),
+        );
+        for node in &zero.nodes {
+            assert!(
+                (node.xik - node.xik_rest).norm() < 1e-12,
+                "expected zero rest strain in tapered follower, got {:?}",
+                node.xik - node.xik_rest
+            );
+        }
     }
 
     #[test]

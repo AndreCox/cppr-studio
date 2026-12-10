@@ -1,26 +1,57 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { SegmentConfig, SegmentResult } from '../core/types';
-import { buildLaserPatterns, layoutPatterns } from '../core/fab/patterns';
+import {
+  buildLaserPatterns,
+  layoutPatterns,
+  patternToDxf,
+  patternToSvg,
+  unrolledHolePolygons,
+} from '../core/fab/patterns';
+import { downloadText, slugify } from '../lib/files';
 import { Button, Icon, Segmented } from './ui';
 
 interface Props {
   cfg: SegmentConfig;
   res: SegmentResult | undefined;
-  onExportSvg: () => void;
-  onExportDxf: () => void;
+  onToast?: (text: string, tone?: 'ok' | 'err') => void;
 }
 
-export function PatternView({ cfg, res, onExportSvg, onExportDxf }: Props) {
+export function PatternView({ cfg, res, onToast }: Props) {
   const [tube, setTube] = useState<'outer' | 'inner'>('outer');
   const [includeTx, setIncludeTx] = useState(cfg.transmission.length < 350);
   const [fullLength, setFullLength] = useState(cfg.transmission.length > 0 && cfg.transmission.length < 260);
+
+  useEffect(() => {
+    setIncludeTx(cfg.transmission.length < 350);
+    setFullLength(cfg.transmission.length > 0 && cfg.transmission.length < 260);
+  }, [cfg.id, cfg.transmission.length]);
 
   const patterns = useMemo(
     () => (res ? buildLaserPatterns(cfg, res, includeTx) : []),
     [cfg, res, includeTx],
   );
+  const exportPatterns = useMemo(
+    () => (res ? buildLaserPatterns(cfg, res, true) : []),
+    [cfg, res],
+  );
   const layout = useMemo(() => layoutPatterns(patterns), [patterns]);
   const pattern = patterns.find((p) => p.tube === tube) ?? patterns[0];
+
+  const handleExportSvg = () => {
+    if (!exportPatterns.length) return;
+    downloadText(
+      `${slugify(cfg.name)}_patterns.svg`,
+      patternToSvg(exportPatterns, cfg.name, 'Unrolled notch and transmission patterns'),
+      'image/svg+xml;charset=utf-8',
+    );
+    onToast?.('Exported SVG laser patterns', 'ok');
+  };
+
+  const handleExportDxf = () => {
+    if (!exportPatterns.length) return;
+    downloadText(`${slugify(cfg.name)}_patterns.dxf`, patternToDxf(exportPatterns), 'application/dxf;charset=utf-8');
+    onToast?.('Exported DXF (AC1015) patterns', 'ok');
+  };
 
   if (!res || !pattern) {
     return (
@@ -56,7 +87,7 @@ export function PatternView({ cfg, res, onExportSvg, onExportDxf }: Props) {
     const u = (a / 360) * circ;
     ticks.push(
       <g key={`a${a}`}>
-        <line x1={zStart} y1={-u} x2={zEnd} y2={-u} stroke="#dbe3ec" strokeWidth={0.05} vectorEffect="non-scaling-stroke" />
+        <line x1={zStart} y1={-u} x2={zEnd} y2={-u} stroke="var(--border)" strokeWidth={0.05} vectorEffect="non-scaling-stroke" />
         <text x={zStart - w * 0.008} y={-u + font * 0.3} className="dim-text" style={{ fontSize: font * 0.8, fill: 'var(--muted)' }} textAnchor="end">{a}°</text>
       </g>,
     );
@@ -81,8 +112,8 @@ export function PatternView({ cfg, res, onExportSvg, onExportDxf }: Props) {
         </label>
         <div className="grow" />
         <span className="tiny faint pattern-count">{pattern.regions.length} cuts · {pattern.length.toFixed(0)} mm long</span>
-        <Button size="sm" icon="download" onClick={onExportSvg}>SVG</Button>
-        <Button size="sm" icon="download" onClick={onExportDxf}>DXF</Button>
+        <Button size="sm" icon="download" onClick={handleExportSvg}>SVG</Button>
+        <Button size="sm" icon="download" onClick={handleExportDxf}>DXF</Button>
       </div>
       <div className="pattern-wrap" style={{ position: 'relative', flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 18 }}>
         <svg
@@ -91,21 +122,21 @@ export function PatternView({ cfg, res, onExportSvg, onExportDxf }: Props) {
           preserveAspectRatio="xMidYMid meet"
           className="pattern-svg"
         >
-          <rect x={zStart} y={-circ} width={w} height={circ} fill="#f8fafc" stroke="#64748b" strokeWidth={font * 0.08} />
+          <rect x={zStart} y={-circ} width={w} height={circ} fill="var(--canvas-bg)" stroke="var(--border-strong)" strokeWidth={font * 0.08} />
           <rect x={pattern.activeStart} y={-circ} width={Math.max(0.05, pattern.activeEnd - pattern.activeStart)} height={circ} className="active" />
           {ticks}
-          {holes.map((h, i) => (
-            <circle
-              key={`h${i}`}
-              cx={h.z}
-              cy={-h.u}
-              r={h.diameter / 2}
-              className="cut"
-              fill="none"
-            >
-              <title>{`Tip cross-pin hole Ø${h.diameter.toFixed(2)} mm · 180° opening`}</title>
-            </circle>
-          ))}
+          {holes.flatMap((h, i) =>
+            unrolledHolePolygons(h, pattern.radius, circ).map((poly, pi) => (
+              <polygon
+                key={`h${i}-${pi}`}
+                points={poly.map((pt) => `${pt.z.toFixed(3)},${(-pt.u).toFixed(3)}`).join(' ')}
+                className="cut"
+                fill="none"
+              >
+                <title>{`Tip cross-pin hole Ø${h.diameter.toFixed(2)} mm · cylinder-intersection profile`}</title>
+              </polygon>
+            )),
+          )}
           {rects.map((r, i) => {
             const y0 = -Math.min(circ, r.u1);
             const h = Math.min(circ, r.u1) - Math.max(0, r.u0);

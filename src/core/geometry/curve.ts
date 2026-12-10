@@ -93,7 +93,10 @@ function profileValue(nodes: ProfileNode[], t: number): number {
 /** Centripetal Catmull–Rom through points, returning a dense polyline. */
 function catmullRom(points: { x: number; z: number }[], perSpan = 48): { x: number; z: number }[] {
   if (points.length < 2) return points.slice();
-  const pts = [points[0], ...points, points[points.length - 1]];
+  const n = points.length;
+  const pStart = { x: 2 * points[0].x - points[1].x, z: 2 * points[0].z - points[1].z };
+  const pEnd = { x: 2 * points[n - 1].x - points[n - 2].x, z: 2 * points[n - 1].z - points[n - 2].z };
+  const pts = [pStart, ...points, pEnd];
   const out: { x: number; z: number }[] = [];
   const alpha = 0.5;
   const tj = (a: { x: number; z: number }, b: { x: number; z: number }, t: number) =>
@@ -211,14 +214,15 @@ export function waypointFrame(spec: ShapeSpec, L: number): WaypointFrame {
   let raw = spec.waypoints.map((p) => ({ x: p.x * L, z: p.z * L }));
   if (raw.length < 2) raw = [{ x: 0, z: 0 }, { x: 0, z: L * 0.8 }];
   const origin = { ...raw[0] };
-  const t0 = Math.atan2(raw[1].x - origin.x, raw[1].z - origin.z);
+  const translated = raw.map((p) => ({ x: p.x - origin.x, z: p.z - origin.z }));
+  const rawDense = catmullRom(translated, 40);
+  const tanIdx = Math.min(rawDense.length - 1, 2);
+  const t0 = rawDense.length >= 2 && Math.hypot(rawDense[tanIdx].x - rawDense[0].x, rawDense[tanIdx].z - rawDense[0].z) > 1e-9
+    ? Math.atan2(rawDense[tanIdx].x - rawDense[0].x, rawDense[tanIdx].z - rawDense[0].z)
+    : Math.atan2(raw[1].x - origin.x, raw[1].z - origin.z);
   const ca = Math.cos(-t0);
   const sa = Math.sin(-t0);
-  const rotated = raw.map((p) => {
-    const dx = p.x - origin.x;
-    const dz = p.z - origin.z;
-    return { x: dx * ca + dz * sa, z: -dx * sa + dz * ca };
-  });
+  const rotated = translated.map((p) => ({ x: p.x * ca + p.z * sa, z: -p.x * sa + p.z * ca }));
   const dense = catmullRom(rotated, 40);
   const cum = cumulative(dense);
   const scale = cum.total > 1e-6 ? L / cum.total : 1;
@@ -253,18 +257,23 @@ function fromWaypoints(spec: ShapeSpec, L: number): { samples: CurveSample[]; le
     };
     samples.push({ s: (L * i) / N, x: p.x, z: p.z, psi: 0, kappa: 0 });
   }
-  // tangents and curvature by finite differences
+  // tangents and curvature by finite differences (continuous unwrapped psi)
+  let prevPsi = 0;
   for (let i = 0; i < samples.length; i++) {
     const a = samples[Math.max(0, i - 1)];
     const b = samples[Math.min(samples.length - 1, i + 1)];
     const dx = b.x - a.x;
     const dz = b.z - a.z;
-    samples[i].psi = Math.atan2(dx, dz);
+    let psi = Math.atan2(dx, dz);
+    if (i > 0) {
+      while (psi - prevPsi > Math.PI) psi -= 2 * Math.PI;
+      while (psi - prevPsi < -Math.PI) psi += 2 * Math.PI;
+    }
+    samples[i].psi = psi;
+    prevPsi = psi;
   }
   for (let i = 1; i < samples.length - 1; i++) {
-    let dpsi = samples[i + 1].psi - samples[i - 1].psi;
-    while (dpsi > Math.PI) dpsi -= 2 * Math.PI;
-    while (dpsi < -Math.PI) dpsi += 2 * Math.PI;
+    const dpsi = samples[i + 1].psi - samples[i - 1].psi;
     samples[i].kappa = dpsi / Math.max(1e-9, samples[i + 1].s - samples[i - 1].s);
   }
   samples[0].kappa = samples[1].kappa;
@@ -287,7 +296,7 @@ function fromWaypoints(spec: ShapeSpec, L: number): { samples: CurveSample[]; le
 }
 
 export function compileDesiredCurve(spec: ShapeSpec, L: number): DesiredCurve {
-  const length = Math.max(1, L);
+  const length = Math.max(1e-6, L);
   const built =
     spec.kind === 'waypoints' ? fromWaypoints(spec, length) : integrateProfile(spec, length);
   const samples = built.samples;

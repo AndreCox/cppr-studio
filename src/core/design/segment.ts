@@ -19,6 +19,7 @@ import {
   type NotchPair,
 } from '../model/mechanics';
 import { findMaterial } from '../materials';
+import { resolveTipFeature } from '../fab/tipFeature';
 import { transmissionDesign } from '../fab/transmission';
 import type {
   Material,
@@ -56,6 +57,7 @@ interface PairEval {
   kappaOuter: number;
   kappaInner: number;
   gInnerCapped: boolean;
+  gInnerMaxCapped: boolean;
   gOuterCapped: boolean;
 }
 
@@ -85,12 +87,19 @@ function evalPair(ctx: Ctx, gOuter: number, kappaAbs: number): PairEval {
   const gRaw = ctx.tableI.gForI(targetI);
   let gInner: number;
   let gInnerCapped = false;
+  let gInnerMaxCapped = false;
   if (gRaw === null) {
-    gInner = targetI > ctx.tableI.at(0).Iyy ? 0 : ctx.gMaxI;
+    if (targetI > ctx.tableI.at(0).Iyy) {
+      gInner = 0;
+    } else {
+      gInner = ctx.gMaxI;
+      gInnerMaxCapped = true;
+    }
     gInnerCapped = true;
   } else {
     gInner = clamp(gRaw, 0, ctx.gMaxI);
-    gInnerCapped = gRaw > ctx.gMaxI + 1e-9 || gRaw < -1e-9;
+    gInnerMaxCapped = gRaw > ctx.gMaxI + 1e-9;
+    gInnerCapped = gInnerMaxCapped || gRaw < -1e-9;
   }
   const secInner = ctx.tableI.at(gInner);
   const d = secOuter.gamma + secInner.gamma;
@@ -98,7 +107,8 @@ function evalPair(ctx: Ctx, gOuter: number, kappaAbs: number): PairEval {
   const EIInner = ctx.EI * secInner.Iyy;
   const alpha = d / Math.max(1e-12, EIOuter + EIInner);
   const kappaOuter = kappaAbs / (1 + secOuter.gamma * kappaAbs);
-  const kappaInner = kappaAbs / (1 - secInner.gamma * kappaAbs);
+  const denI = 1 - secInner.gamma * kappaAbs;
+  const kappaInner = denI > 1e-9 ? kappaAbs / denI : Infinity;
   const eOB = Math.abs(kappaOuter) * (secOuter.R - secOuter.gamma);
   const eOC = Math.abs(kappaOuter) * (secOuter.xMax - secOuter.xbar);
   const eIB = Math.abs(kappaInner) * (secInner.R - secInner.gamma);
@@ -123,6 +133,7 @@ function evalPair(ctx: Ctx, gOuter: number, kappaAbs: number): PairEval {
     kappaOuter,
     kappaInner,
     gInnerCapped,
+    gInnerMaxCapped,
     gOuterCapped: gOuter >= ctx.gMaxO - 1e-9,
   };
 }
@@ -142,22 +153,29 @@ function solveBenchmark(ctx: Ctx, kappaAbs: number): Benchmark {
     const pair = evalPair(ctx, 0, 0);
     return { pair, alpha: 0, kappa: 0, strainLimited: false, feasible: true, maxUtil: 0 };
   }
-  const u0 = evalPair(ctx, 0, kappaAbs).util;
   const uTopPair = evalPair(ctx, ctx.gMaxO, kappaAbs);
-  if (uTopPair.util > 1 + 1e-6) {
+  if (kappaAbs > ctx.kappaClamp || !Number.isFinite(uTopPair.util) || uTopPair.util > 1 + 1e-6) {
     return {
       pair: uTopPair, alpha: uTopPair.alpha, kappa: kappaAbs,
       strainLimited: true, feasible: false, maxUtil: uTopPair.util,
     };
   }
+  const u0 = evalPair(ctx, 0, kappaAbs).util;
   if (u0 <= 1) {
-    // The curvature is gentle enough that a solid tube meets the strain limit.
-    // Use a minimum-depth hinge to keep the pair actuable without a degenerate
-    // (zero-compliance, infinite-force) design.
-    const pair = evalPair(ctx, minG, kappaAbs);
+    const pairMin = evalPair(ctx, minG, kappaAbs);
+    if (pairMin.util <= 1) {
+      // Gentle curvature: solid tube and minimum-depth hinge both satisfy strain limit.
+      return {
+        pair: pairMin, alpha: pairMin.alpha, kappa: kappaAbs,
+        strainLimited: false, feasible: true, maxUtil: pairMin.util,
+      };
+    }
+    // Non-monotonic inner cut-edge strain at minG: bisect on [minG, gMaxO].
+    const g = bisect((x) => evalPair(ctx, x, kappaAbs).util - 1, minG, ctx.gMaxO);
+    const pair = evalPair(ctx, g, kappaAbs);
     return {
       pair, alpha: pair.alpha, kappa: kappaAbs,
-      strainLimited: false, feasible: true, maxUtil: pair.util,
+      strainLimited: true, feasible: true, maxUtil: pair.util,
     };
   }
   const g = bisect(
@@ -198,7 +216,8 @@ function sequentialKappas(
 ): number[] {
   const out: number[] = [];
   let pose = { x: 0, z: 0, psi: 0 };
-  const kRef = Math.max(curve.maxKappa * 2.2, 0.01);
+  const cellScale = (L / n) / Math.max(1e-6, l);
+  const kRefBase = Math.max(curve.maxKappa * cellScale * 2.5, 0.05);
   const advance = (kappa: number) => {
     const p = { ...pose };
     if (Math.abs(kappa) > 1e-10) {
@@ -228,14 +247,15 @@ function sequentialKappas(
     while (segTurn > Math.PI) segTurn -= 2 * Math.PI;
     while (segTurn < -Math.PI) segTurn += 2 * Math.PI;
     const natural = l > 1e-9 ? segTurn / l : 0;
+    const kSpan = Math.max(kRefBase, Math.abs(natural) * 2.5);
     let bestK = natural;
     let found = false;
     const N = 81;
-    let prevK = -kRef;
+    let prevK = -kSpan;
     let prevE = err(prevK);
     let bestDist = Infinity;
     for (let i = 1; i <= N; i++) {
-      const k = -kRef + ((2 * kRef) * i) / N;
+      const k = -kSpan + ((2 * kSpan) * i) / N;
       const e = err(k);
       if (prevE === 0 || prevE * e < 0) {
         const root = bisect(err, prevK, k, 45);
@@ -364,11 +384,11 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
     (best, k, i) => (Math.abs(k) > Math.abs(kappaTargets[best]) ? i : best),
     0,
   );
-  const kappaM = Math.abs(kappaTargets[mIdx]);
-  const benchmark = solveBenchmark(ctx, kappaM);
+  let benchIdx = mIdx;
+  let benchmark = solveBenchmark(ctx, Math.abs(kappaTargets[benchIdx]));
   if (!benchmark.feasible) {
     errors.push(
-      `No valid notch depth: at the peak curvature ${(kappaM * 1000).toFixed(1)} 1/m the strain limit ` +
+      `No valid notch depth: at the peak curvature ${(Math.abs(kappaTargets[mIdx]) * 1000).toFixed(1)} 1/m the strain limit ` +
         `is exceeded even at the maximum allowed depth. Reduce the curvature or raise the strain limit.`,
     );
     return empty;
@@ -379,38 +399,65 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
         'the stiffness/force trade-off, and the actuation force may be higher than a strain-limited design.',
     );
   }
-  const alphaM = benchmark.alpha;
 
-  // Solve each notch for the compliance target alpha_j = alpha_m * kappa_j / kappa_m.
-  const designs: {
+  interface NotchDesignEntry {
     gO: number; gI: number; secO: SectionProps; secI: SectionProps;
-    d: number; alpha: number; capped: boolean; EIUnmatched: boolean;
-  }[] = [];
-  for (let j = 0; j < n; j++) {
-    const kAbs = Math.abs(kappaTargets[j]);
-    if (!(kAbs > 1e-9) || !(alphaM > 0)) {
-      const secO = tableO.at(0);
-      const secI = tableI.at(0);
-      designs.push({ gO: 0, gI: 0, secO, secI, d: 0, alpha: 0, capped: false, EIUnmatched: false });
-      continue;
+    d: number; alpha: number; capped: boolean; EIUnmatched: boolean; util: number;
+  }
+  const solveForAlpha = (alphaRef: number, kappaRef: number): NotchDesignEntry[] => {
+    const entries: NotchDesignEntry[] = [];
+    for (let j = 0; j < n; j++) {
+      const kAbs = Math.abs(kappaTargets[j]);
+      if (!(kAbs > 1e-9) || !(alphaRef > 0) || !(kappaRef > 1e-9)) {
+        const secO = tableO.at(0);
+        const secI = tableI.at(0);
+        entries.push({ gO: 0, gI: 0, secO, secI, d: 0, alpha: 0, capped: false, EIUnmatched: false, util: 0 });
+        continue;
+      }
+      const targetAlpha = alphaRef * (kAbs / kappaRef);
+      const aTop = evalPair(ctx, gMaxO, kAbs).alpha;
+      let gO: number;
+      let capped = false;
+      if (targetAlpha >= aTop) {
+        gO = gMaxO;
+        capped = true;
+      } else {
+        gO = bisect((x) => evalPair(ctx, x, kAbs).alpha - targetAlpha, 0, gMaxO);
+        if (Math.abs(gO - gMaxO) < 1e-6) capped = true;
+      }
+      const ev = evalPair(ctx, gO, kAbs);
+      const EIUnmatched = Math.abs(ev.EIOuter - ev.EIInner) / Math.max(ev.EIOuter, ev.EIInner) > 0.06;
+      entries.push({
+        gO, gI: ev.gInner, secO: ev.secOuter, secI: ev.secInner,
+        d: ev.d, alpha: ev.alpha, capped: capped || ev.gInnerMaxCapped, EIUnmatched, util: ev.util,
+      });
     }
-    const targetAlpha = alphaM * (kAbs / kappaM);
-    const aTop = evalPair(ctx, gMaxO, kAbs).alpha;
-    let gO: number;
-    let capped = false;
-    if (targetAlpha >= aTop) {
-      gO = gMaxO;
-      capped = true;
-    } else {
-      gO = bisect((x) => evalPair(ctx, x, kAbs).alpha - targetAlpha, 0, gMaxO);
-      if (Math.abs(gO - gMaxO) < 1e-6) capped = true;
+    return entries;
+  };
+
+  let alphaRef = benchmark.alpha;
+  let kappaRef = Math.abs(kappaTargets[benchIdx]);
+  let designs = solveForAlpha(alphaRef, kappaRef);
+
+  // Oliver–Butler outer benchmark iteration: if a shallower notch exceeds the strain
+  // limit, re-benchmark on the highest-utilisation notch to tighten alphaRef.
+  for (let pass = 0; pass < 4; pass++) {
+    let worstIdx = -1;
+    let worstUtil = 1 + 1e-4;
+    for (let j = 0; j < n; j++) {
+      if (!designs[j].capped && designs[j].util > worstUtil) {
+        worstUtil = designs[j].util;
+        worstIdx = j;
+      }
     }
-    const ev = evalPair(ctx, gO, kAbs);
-    const EIUnmatched = Math.abs(ev.EIOuter - ev.EIInner) / Math.max(ev.EIOuter, ev.EIInner) > 0.06;
-    designs.push({
-      gO, gI: ev.gInner, secO: ev.secOuter, secI: ev.secInner,
-      d: ev.d, alpha: ev.alpha, capped: capped || ev.gInnerCapped, EIUnmatched,
-    });
+    if (worstIdx < 0) break;
+    const nextBench = solveBenchmark(ctx, Math.abs(kappaTargets[worstIdx]));
+    if (!nextBench.feasible) break;
+    benchIdx = worstIdx;
+    benchmark = nextBench;
+    alphaRef = nextBench.alpha;
+    kappaRef = Math.abs(kappaTargets[benchIdx]);
+    designs = solveForAlpha(alphaRef, kappaRef);
   }
 
   // Build the notch pairs and the physical notch pattern.
@@ -443,8 +490,6 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
       st.outerBackbone / allowO, st.outerCut / allowO,
       st.innerBackbone / allowI, st.innerCut / allowI,
     );
-    const tauEst = pair.d > 1e-12 && kAbs > 1e-9 ? Math.abs(tensionAt(pair, kappaSigned)) : 0;
-    const hCrit = tauEst > 1e-9 ? Math.PI * Math.sqrt(pair.EIInner / tauEst) : Infinity;
     const notch: NotchResult = {
       index: j,
       zCenter: z + h / 2,
@@ -473,34 +518,18 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
       strainInnerCut: st.innerCut,
       strainMax: st.max,
       strainUtilisation: util,
-      bucklingRatio: hCrit <= 0 ? Infinity : Number.isFinite(hCrit) ? h / hCrit : 0,
+      bucklingRatio: 0,
       closureLimit: pair.kappaClamp,
       depthCapped: dsn.capped,
       EIUnmatched: dsn.EIUnmatched,
       warnings: [],
     };
-    if (util > 1.001) {
-      notch.warnings.push(
-        `Strain ${(notch.strainMax * 100).toFixed(2)} % exceeds the allowable ` +
-          `${(Math.min(allowO, allowI) * 100).toFixed(2)} %.`,
-      );
-      warnings.push(
-        `Notch ${j + 1} exceeds the strain limit (${(notch.strainMax * 100).toFixed(2)} %).`,
-      );
-    }
     if (dsn.capped) {
       notch.warnings.push('Notch hit the maximum depth / minimum backbone limit; compliance target not met.');
       warnings.push(`Notch ${j + 1} is depth-capped.`);
     }
     if (dsn.EIUnmatched) {
       notch.warnings.push('Inner and outer notch flexural rigidities differ (EI constraint not met).');
-    }
-    if (notch.bucklingRatio > 1) {
-      notch.warnings.push(
-        `Notch length h = ${h.toFixed(2)} mm exceeds the Euler buckling length ` +
-          `${(h / notch.bucklingRatio).toFixed(2)} mm at the design force.`,
-      );
-      warnings.push(`Notch ${j + 1} may buckle; increase the notch count to shorten h.`);
     }
     if (kAbs > pair.kappaClamp) {
       notch.warnings.push('Desired curvature exceeds the notch self-contact limit.');
@@ -544,21 +573,29 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
         'after the transmission. It is part of the complete tube, laser pattern and STEP/STL export; no separate sleeve.',
     );
   }
-  if (cfg.transmission.pattern !== 'solid' && cfg.transmission.length > 0) {
+  const innerTxPattern = cfg.transmission.innerPattern ?? cfg.transmission.pattern;
+  if ((cfg.transmission.pattern !== 'solid' || innerTxPattern !== 'solid') && cfg.transmission.length > 0) {
     const txO = transmissionDesign(cfg, 'outer');
     const txI = transmissionDesign(cfg, 'inner');
     const minF = Math.min(txO.meta.minFeature || 99, txI.meta.minFeature || 99);
-    if (txO.meta.segments > 0) {
+    const txSummary = txO.meta.segments > 0 ? txO : txI;
+    if (txSummary.meta.segments > 0) {
       info.push(
-        `Transmission: ${txO.meta.segments} bending segments × ${txO.meta.levels} rows × ` +
-          `${txO.meta.slotsPerRev} slots/rev, ${txO.meta.slotAngleDeg.toFixed(0)}° slots, ` +
-          `${txO.meta.postDeg.toFixed(0)}° posts, ${txO.meta.bridgeDeg.toFixed(0)}° bridges, ` +
-          `${txO.meta.gap.toFixed(2)} mm solid gaps, min feature ${minF.toFixed(2)} mm.`,
+        `Transmission: ${txSummary.meta.segments} bending segments × ${txSummary.meta.levels} rows × ` +
+          `${txSummary.meta.slotsPerRev} slots/rev, ${txSummary.meta.slotAngleDeg.toFixed(0)}° slots, ` +
+          `${txSummary.meta.postDeg.toFixed(0)}° posts, ${txSummary.meta.bridgeDeg.toFixed(0)}° bridges, ` +
+          `${txSummary.meta.gap.toFixed(2)} mm solid gaps, min feature ${minF.toFixed(2)} mm.`,
       );
     }
     for (const note of [...txO.notes, ...txI.notes]) {
       if (!info.includes(note)) info.push(note);
     }
+  }
+  if (cfg.tipFeature?.enabled && cfg.tipFeature.holeDiameter >= inner.id * 0.9) {
+    warnings.push(
+      `Tip cross-pin diameter (${cfg.tipFeature.holeDiameter.toFixed(2)} mm) approaches or exceeds ` +
+        `inner lumen ID (${inner.id.toFixed(2)} mm).`,
+    );
   }
 
   const activeTubeLength = z;
@@ -571,9 +608,9 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
   if (cfg.beta < 0.35 || cfg.beta > 0.65) {
     info.push('β outside 0.35–0.65: the notch/rigid ratio is far from the validated range (β ≈ 0.5).');
   }
-  const deepest = Math.min(...notchResults.map((x) => x.gOuter)) / outer.od;
-  if (notchResults.length > 0 && deepest < 0.5) {
-    info.push('Some notches are shallower than 50 % of the OD; they will be relatively stiff.');
+  const shallowest = notchResults.length > 0 ? Math.min(...notchResults.map((x) => x.gOuter)) / tableO.gPhysMax : 1;
+  if (notchResults.length > 0 && shallowest < 0.5) {
+    info.push('Some notches are shallower than 50 % of the cut limit; they will be relatively stiff.');
   }
 
   const qDesign = actuationForKappas(notches, kappaTargets);
@@ -584,6 +621,58 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
   const tauDesign = designState.tau;
   if (!designState.converged) {
     warnings.push('The exact model did not fully converge at the design actuation.');
+  }
+
+  // Update achieved design curvatures, edge strains, and Euler buckling after solving actuation.
+  for (let j = 0; j < n; j++) {
+    const notch = notchResults[j];
+    const pair = notches[j];
+    const kappaUsed =
+      designState.converged && designState.kappas.length === n ? designState.kappas[j] : notch.kappaTarget;
+    const st = notchStrains(pair, kappaUsed);
+    const util = Math.max(
+      st.outerBackbone / allowO, st.outerCut / allowO,
+      st.innerBackbone / allowI, st.innerCut / allowI,
+    );
+    notch.kappaDesign = kappaUsed;
+    notch.kappaOuter = kappaOuterOf(pair, kappaUsed);
+    notch.kappaInner = kappaInnerOf(pair, kappaUsed);
+    notch.strainOuterBackbone = st.outerBackbone;
+    notch.strainOuterCut = st.outerCut;
+    notch.strainInnerBackbone = st.innerBackbone;
+    notch.strainInnerCut = st.innerCut;
+    notch.strainMax = st.max;
+    notch.strainUtilisation = util;
+
+    const kAbs = Math.abs(kappaUsed);
+    const tauActual = designState.converged
+      ? Math.abs(tauDesign)
+      : Math.abs(pair.d) > 1e-12 && kAbs > 1e-9
+        ? Math.abs(tensionAt(pair, kappaUsed))
+        : 0;
+    const inCompressionEI = qDesign >= 0 ? pair.EIOuter : pair.EIInner;
+    const hCrit =
+      Math.abs(pair.d) > 1e-12 && kAbs > 1e-9 && tauActual > 1e-9
+        ? Math.PI * Math.sqrt(inCompressionEI / tauActual)
+        : Infinity;
+    notch.bucklingRatio = hCrit <= 0 ? Infinity : Number.isFinite(hCrit) ? notch.h / hCrit : 0;
+
+    if (util > 1.001) {
+      notch.warnings.push(
+        `Strain ${(notch.strainMax * 100).toFixed(2)} % exceeds the allowable ` +
+          `${(Math.min(allowO, allowI) * 100).toFixed(2)} %.`,
+      );
+      warnings.push(
+        `Notch ${j + 1} exceeds the strain limit (${(notch.strainMax * 100).toFixed(2)} %).`,
+      );
+    }
+    if (notch.bucklingRatio > 1) {
+      notch.warnings.push(
+        `Notch length h = ${notch.h.toFixed(2)} mm exceeds the Euler buckling length ` +
+          `${(notch.h / notch.bucklingRatio).toFixed(2)} mm at the design force.`,
+      );
+      warnings.push(`Notch ${j + 1} may buckle; increase the notch count to shorten h.`);
+    }
   }
 
   // shape error
@@ -627,6 +716,8 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
     notches: notchResults,
     designState,
     sweep,
+    notchPairs: notches,
+    firstNotchLockout: cfg.firstNotchLockout,
     qDesign,
     tauDesign,
     rmsError,
@@ -647,14 +738,19 @@ export function tightestRadius(res: SegmentResult): number | null {
   return k > 0 ? 1 / k : null;
 }
 
-/** Total tube length including the transmission section. */
+/** Total tube length including transmission, solid extensions, lead-in, and tip extension. */
 export function tubeLengths(cfg: SegmentConfig, res: SegmentResult): { outer: number; inner: number } {
   const trans = Math.max(0, cfg.transmission.length);
   const c = cfg.transmission.coupler;
   const solid = c?.enabled ? Math.max(0, c.length) : 0;
+  const outerGeom = { od: cfg.outerTube.od, id: cfg.outerTube.od - 2 * cfg.outerTube.wall };
+  const innerGeom = { od: cfg.innerTube.od, id: cfg.innerTube.od - 2 * cfg.innerTube.wall };
+  const tipO = resolveTipFeature(cfg.tipFeature, outerGeom)?.extension ?? 0;
+  const tipI = resolveTipFeature(cfg.tipFeature, innerGeom)?.extension ?? 0;
+  const leadIn = Math.min(3, Math.max(0.5, (res.notches[0]?.c ?? 1) / 2));
   return {
-    outer: res.activeTubeLength + trans + Math.max(0, cfg.outerExtension || 0) + (c?.tubes !== 'inner' ? solid : 0),
-    inner: res.activeTubeLength + trans + Math.max(0, cfg.innerExtension || 0) + (c?.tubes !== 'outer' ? solid : 0),
+    outer: res.activeTubeLength + trans + leadIn + tipO + Math.max(0, cfg.outerExtension || 0) + (c?.tubes !== 'inner' ? solid : 0),
+    inner: res.activeTubeLength + trans + leadIn + tipI + Math.max(0, cfg.innerExtension || 0) + (c?.tubes !== 'outer' ? solid : 0),
   };
 }
 

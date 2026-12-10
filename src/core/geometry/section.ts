@@ -401,20 +401,15 @@ export function sectionLoops(tube: TubeGeometry, cutType: CutType, gRaw: number,
     ];
   }
 
-  // Deep notch: C-shaped section, notch breaks through the inner wall.
+  // Deep notch: C-shaped section, notch breaks through the inner wall (or removes the bore completely if c <= -a).
   const thR = Math.acos(clamp(c / R, -1, 1));
-  const thA = Math.acos(clamp(c / a, -1, 1));
-  const Yr = Math.sqrt(Math.max(0, R * R - c * c));
-  const Ya = Math.sqrt(Math.max(0, a * a - c * c));
   const outer = arc(R, thR, 2 * Math.PI - thR, arcSteps);
+  if (c <= -a) {
+    return [{ points: outer, hole: false }];
+  }
+  const thA = Math.acos(clamp(c / a, -1, 1));
   const inner = arc(a, 2 * Math.PI - thA, thA, Math.max(24, Math.floor(arcSteps / 2)));
-  // outer: upper cut corner -> around the back -> lower cut corner
-  // then up the cut face to the inner lower corner, inner arc back (clockwise),
-  // up the inner cut face and close.
-  const points = [...outer, { x: c, y: -Ya }, ...inner];
-  void Yr;
-  void Ya;
-  return [{ points, hole: false }];
+  return [{ points: [...outer, ...inner], hole: false }];
 }
 
 /** Signed area of a loop (positive = CCW). */

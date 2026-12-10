@@ -1,176 +1,329 @@
-import type { SegmentConfig } from '../types';
+import type { SegmentConfig, TipFeatureConfig } from '../types';
 import type { Mesh } from './tubeMesh';
 
 const TAU = Math.PI * 2;
 const clamp = (v: number, lo: number, hi: number) => (v < lo ? lo : v > hi ? hi : v);
+const norm2pi = (a: number) => {
+  let r = a % TAU;
+  if (r < 0) r += TAU;
+  return r;
+};
+
+export interface ResolvedTipFeature {
+  enabled: true;
+  extension: number;
+  holeDiameter: number;
+  holeDistance: number;
+  angleDeg: number;
+  angleRad: number;
+  z0: number;
+  z1: number;
+  zH: number;
+}
 
 /**
- * Short straight collar added to both tube tips, with a diametric cross-hole.
+ * Canonical tip cross-pin parameter resolver shared by STL meshing, laser
+ * pattern unrolling, CAD STEP export, and length accounting.
+ */
+export function resolveTipFeature(
+  tipFeature: TipFeatureConfig | undefined,
+  tube: { od: number; id: number },
+  tipZ = 0,
+): ResolvedTipFeature | null {
+  if (!tipFeature?.enabled) return null;
+  const holeDiameter = clamp(tipFeature.holeDiameter, 1, 8);
+  const r = holeDiameter / 2;
+  let extension = clamp(tipFeature.extension, 2, 40);
+  const holeDistance = clamp(
+    tipFeature.holeDistance,
+    r + 0.6,
+    Math.max(r + 0.6, extension - r - 0.6),
+  );
+  extension = Math.max(extension, holeDistance + r + 0.6);
+  const z0 = tipZ;
+  const z1 = tipZ + extension;
+  const zH = z1 - holeDistance;
+  if (zH - r < tipZ + 0.4) return null;
+  void tube;
+  return {
+    enabled: true,
+    extension,
+    holeDiameter,
+    holeDistance,
+    angleDeg: tipFeature.angleDeg,
+    angleRad: (tipFeature.angleDeg * Math.PI) / 180,
+    z0,
+    z1,
+    zH,
+  };
+}
+
+const OGRID_M = 12; // 4 * 12 = 48 segments around each cross-pin hole bore
+const OGRID_K = 4;  // radial transition rings in each O-grid
+const STRIP_S = 24; // angular segments along each solid side strip
+
+function collarPartition(resolved: ResolvedTipFeature, tube: { od: number; id: number }) {
+  const R = tube.od / 2;
+  const a = Math.max(0.3, tube.id / 2);
+  const rMesh = Math.min(resolved.holeDiameter / 2, a * 0.94);
+  const phiMax = Math.asin(clamp(rMesh / a, 0, 0.94));
+  const phiBox = Math.min(Math.PI * 0.44, Math.max(phiMax * 1.15, Math.PI / 4));
+  return { R, a, rMesh, phiBox };
+}
+
+/**
+ * Returns the exact normalized angular stations at `z = tipZ` used by the
+ * analytical tip collar so `buildTubeMesh` can stitch seamlessly onto it.
+ */
+export function getTipCollarAngles(
+  cfg: SegmentConfig,
+  tube: { od: number; id: number },
+  tipZ: number,
+): number[] {
+  const res = resolveTipFeature(cfg.tipFeature, tube, tipZ);
+  if (!res) return [];
+  const { phiBox } = collarPartition(res, tube);
+  const theta0 = res.angleRad;
+  const localAngles: number[] = [];
+
+  const pushSpan = (start: number, end: number, steps: number) => {
+    for (let i = 0; i < steps; i++) {
+      localAngles.push(start + ((end - start) * i) / steps);
+    }
+  };
+  pushSpan(-phiBox, phiBox, OGRID_M);
+  pushSpan(phiBox, Math.PI - phiBox, STRIP_S);
+  pushSpan(Math.PI - phiBox, Math.PI + phiBox, OGRID_M);
+  pushSpan(Math.PI + phiBox, TAU - phiBox, STRIP_S);
+
+  const uniq: number[] = [];
+  for (const phi of localAngles) {
+    const ang = norm2pi(phi + theta0);
+    if (!uniq.some((x) => Math.abs(x - ang) < 1e-7 || Math.abs(x - ang - TAU) < 1e-7 || Math.abs(ang - x - TAU) < 1e-7)) {
+      uniq.push(ang);
+    }
+  }
+  uniq.sort((p, q) => p - q);
+  return uniq;
+}
+
+interface Vec3 { x: number; y: number; z: number }
+
+class TipBuilder {
+  positions: number[] = [];
+  triangles: number[] = [];
+
+  private add(p: Vec3): number {
+    const snap = (v: number) => (Math.abs(v) < 1e-9 ? 0 : v);
+    this.positions.push(snap(p.x), snap(p.y), snap(p.z));
+    return this.positions.length / 3 - 1;
+  }
+
+  addTri(a: Vec3, b: Vec3, c: Vec3, hint: Vec3) {
+    const ux = b.x - a.x, uy = b.y - a.y, uz = b.z - a.z;
+    const vx = c.x - a.x, vy = c.y - a.y, vz = c.z - a.z;
+    const nx = uy * vz - uz * vy;
+    const ny = uz * vx - ux * vz;
+    const nz = ux * vy - uy * vx;
+    if (nx * hint.x + ny * hint.y + nz * hint.z < 0) {
+      [b, c] = [c, b];
+    }
+    this.triangles.push(this.add(a), this.add(b), this.add(c));
+  }
+
+  addQuad(a: Vec3, b: Vec3, c: Vec3, d: Vec3, hint: Vec3) {
+    this.addTri(a, b, c, hint);
+    this.addTri(a, c, d, hint);
+  }
+
+  finish(): Mesh {
+    let volume = 0;
+    const P = this.positions;
+    for (let t = 0; t < this.triangles.length; t += 3) {
+      const ia = this.triangles[t] * 3;
+      const ib = this.triangles[t + 1] * 3;
+      const ic = this.triangles[t + 2] * 3;
+      const ax = P[ia], ay = P[ia + 1], az = P[ia + 2];
+      const bx = P[ib], by = P[ib + 1], bz = P[ib + 2];
+      const cx = P[ic], cy = P[ic + 1], cz = P[ic + 2];
+      volume +=
+        (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6;
+    }
+    return { positions: this.positions, triangles: this.triangles, volume };
+  }
+}
+
+/**
+ * Exact analytical straight collar with a smooth diametric cross-pin hole.
  *
- * The hole runs along a radial direction through the entire tube, so it exits
- * on both sides (openings 180° apart). The outer and inner tube extensions use
- * the same axial position and angle, so a 1.75 mm filament pin can pass through
- * both tubes and lock the tips together.
- *
- * The collar is voxelised in (theta, rho, z) so the circular cross-hole and the
- * tube walls form a closed surface without a CSG dependency.
+ * Uses a 4-quadrant O-grid around both 180°-apart circular openings on the
+ * outer and inner cylindrical walls, joined by ruled circular bore quads and
+ * closed end annuli. Zero voxelization, zero z-fighting, zero internal caps.
  */
 export function buildTipExtension(
   cfg: SegmentConfig,
   tube: { od: number; id: number },
   tipZ: number,
+  opts: { omitBottomCap?: boolean } = {},
 ): Mesh | null {
-  const f = cfg.tipFeature;
-  if (!f?.enabled) return null;
+  const res = resolveTipFeature(cfg.tipFeature, tube, tipZ);
+  if (!res) return null;
 
-  const R = tube.od / 2;
-  const a = Math.max(0.3, tube.id / 2);
-  const holeD = clamp(f.holeDiameter, 1, 8);
-  const r = holeD / 2;
-  let ext = clamp(f.extension, 2, 40);
-  const holeDist = clamp(f.holeDistance, r + 0.6, Math.max(r + 0.6, ext - r - 0.6));
-  ext = Math.max(ext, holeDist + r + 0.6);
-  const overlap = Math.min(2, Math.max(0.8, ext * 0.25));
-  const z0 = tipZ - overlap;
-  const z1 = tipZ + ext;
-  const zH = z1 - holeDist;
-  if (zH - r < tipZ + 0.4) return null;
+  const { R, a, rMesh, phiBox } = collarPartition(res, tube);
+  const { z0, z1, zH, angleRad: theta0 } = res;
+  const nHole = 4 * OGRID_M;
+  const b = new TipBuilder();
 
-  const theta0 = (f.angleDeg * Math.PI) / 180;
-  const ct = Math.cos(theta0);
-  const st = Math.sin(theta0);
+  const cylPoint = (rho: number, worldAng: number, z: number): Vec3 => ({
+    x: rho * Math.cos(worldAng),
+    y: rho * Math.sin(worldAng),
+    z,
+  });
 
-  const Nt = 180;                 // 2° around the tube
-  const wall = Math.max(0.6, R - a);
-  const Nr = Math.max(4, Math.ceil(wall / 0.15));
-  const Nz = Math.max(8, Math.ceil((z1 - z0) / 0.15));
-  const dt = TAU / Nt;
-  const dr = (R - a) / Nr;
-  const dz = (z1 - z0) / Nz;
+  const rotHint = (hx: number, hy: number, hz: number): Vec3 => {
+    const ct = Math.cos(theta0);
+    const st = Math.sin(theta0);
+    return { x: hx * ct - hy * st, y: hx * st + hy * ct, z: hz };
+  };
 
-  // Material grid (theta is periodic).
-  const mat: boolean[][][] = [];
-  for (let i = 0; i < Nt; i++) {
-    const th = (i + 0.5) * dt;
-    const c = Math.cos(th);
-    const s = Math.sin(th);
-    const plane: boolean[][] = [];
-    for (let j = 0; j < Nr; j++) {
-      const rho = a + (j + 0.5) * dr;
-      const x = rho * c;
-      const y = rho * s;
-      const line: boolean[] = [];
-      for (let k = 0; k < Nz; k++) {
-        const z = z0 + (k + 0.5) * dz;
-        const tangential = -x * st + y * ct;
-        const removed = tangential * tangential + (z - zH) * (z - zH) < r * r;
-        line.push(!removed);
+  // Box perimeter coordinates (phi in [-phiBox, phiBox], z in [z0, z1]) for k = 0..nHole-1
+  const boxCoord = (k: number): { phi: number; z: number } => {
+    const idx = ((k % nHole) + nHole) % nHole;
+    const q = Math.floor(idx / OGRID_M);
+    const f = (idx % OGRID_M) / OGRID_M;
+    if (q === 0) return { phi: phiBox, z: z0 + (z1 - z0) * f };
+    if (q === 1) return { phi: phiBox - 2 * phiBox * f, z: z1 };
+    if (q === 2) return { phi: -phiBox, z: z1 - (z1 - z0) * f };
+    return { phi: -phiBox + 2 * phiBox * f, z: z0 };
+  };
+
+  const holeAlpha = (k: number) => -Math.PI / 4 + (TAU * k) / nHole;
+
+  // Build both +X (sideSign = +1, angle = theta0 + phi) and -X (sideSign = -1, angle = theta0 + pi - phi)
+  for (const sideSign of [1, -1] as const) {
+    const toWorldAngle = (phi: number, snapBoundary: boolean): number => {
+      const raw = sideSign > 0 ? theta0 + phi : theta0 + Math.PI - phi;
+      return snapBoundary ? norm2pi(raw) : raw;
+    };
+
+    for (const [rho, outwardSign] of [[R, 1], [a, -1]] as const) {
+      const ringGrid: { ang: number; rawAng: number; z: number }[][] = [];
+      for (let t = 0; t <= OGRID_K; t++) {
+        const u = t / OGRID_K;
+        const isBoundary = t === OGRID_K;
+        const ring: { ang: number; rawAng: number; z: number }[] = [];
+        for (let k = 0; k < nHole; k++) {
+          const al = holeAlpha(k);
+          const yHole = rMesh * Math.cos(al);
+          const zHole = zH + rMesh * Math.sin(al);
+          const phiHole = Math.asin(clamp(yHole / rho, -0.999, 0.999));
+          const bc = boxCoord(k);
+          const phi = (1 - u) * phiHole + u * bc.phi;
+          const z = (1 - u) * zHole + u * bc.z;
+          const rawAng = sideSign > 0 ? theta0 + phi : theta0 + Math.PI - phi;
+          ring.push({ ang: toWorldAngle(phi, isBoundary), rawAng, z });
+        }
+        ringGrid.push(ring);
       }
-      plane.push(line);
-    }
-    mat.push(plane);
-  }
 
-  const positions: number[] = [];
-  const tris: number[] = [];
-  const nodeMap = new Map<string, number>();
-  const node = (i: number, j: number, k: number): number => {
-    const ii = ((i % Nt) + Nt) % Nt;
-    const key = `${ii},${j},${k}`;
-    const hit = nodeMap.get(key);
-    if (hit !== undefined) return hit;
-    const th = ii * dt;
-    const rho = a + j * dr;
-    const z = z0 + k * dz;
-    positions.push(rho * Math.cos(th), rho * Math.sin(th), z);
-    const idx = positions.length / 3 - 1;
-    nodeMap.set(key, idx);
-    return idx;
-  };
-  const addTri = (i0: number, i1: number, i2: number, desired: [number, number, number]) => {
-    const p = positions;
-    const ax = p[i1 * 3] - p[i0 * 3];
-    const ay = p[i1 * 3 + 1] - p[i0 * 3 + 1];
-    const az = p[i1 * 3 + 2] - p[i0 * 3 + 2];
-    const bx = p[i2 * 3] - p[i0 * 3];
-    const by = p[i2 * 3 + 1] - p[i0 * 3 + 1];
-    const bz = p[i2 * 3 + 2] - p[i0 * 3 + 2];
-    const nx = ay * bz - az * by;
-    const ny = az * bx - ax * bz;
-    const nz = ax * by - ay * bx;
-    if (nx * desired[0] + ny * desired[1] + nz * desired[2] < 0) tris.push(i0, i2, i1);
-    else tris.push(i0, i1, i2);
-  };
-  const face = (
-    p0: number, p1: number, p2: number, p3: number,
-    desired: [number, number, number],
-  ) => {
-    addTri(p0, p1, p2, desired);
-    addTri(p0, p2, p3, desired);
-  };
-  const isMat = (i: number, j: number, k: number): boolean => {
-    if (j < 0 || j >= Nr || k < 0 || k >= Nz) return false;
-    const ii = ((i % Nt) + Nt) % Nt;
-    return mat[ii][j][k];
-  };
-
-  for (let i = 0; i < Nt; i++) {
-    const th = (i + 0.5) * dt;
-    const c = Math.cos(th);
-    const s = Math.sin(th);
-    const thPlus = (i + 1) * dt;
-    const thMinus = i * dt;
-    for (let j = 0; j < Nr; j++) {
-      for (let k = 0; k < Nz; k++) {
-        if (!mat[i][j][k]) continue;
-        if (!isMat(i + 1, j, k)) {
-          // face at the +theta boundary
-          face(node(i + 1, j, k), node(i + 1, j + 1, k), node(i + 1, j + 1, k + 1), node(i + 1, j, k + 1),
-            [-Math.sin(thPlus), Math.cos(thPlus), 0]);
-        }
-        if (!isMat(i - 1, j, k)) {
-          face(node(i, j, k), node(i, j + 1, k), node(i, j + 1, k + 1), node(i, j, k + 1),
-            [Math.sin(thMinus), -Math.cos(thMinus), 0]);
-        }
-        if (!isMat(i, j + 1, k)) {
-          face(node(i, j + 1, k), node(i + 1, j + 1, k), node(i + 1, j + 1, k + 1), node(i, j + 1, k + 1),
-            [c, s, 0]);
-        }
-        if (!isMat(i, j - 1, k)) {
-          face(node(i, j, k), node(i + 1, j, k), node(i + 1, j, k + 1), node(i, j, k + 1),
-            [-c, -s, 0]);
-        }
-        if (!isMat(i, j, k + 1)) {
-          face(node(i, j, k + 1), node(i + 1, j, k + 1), node(i + 1, j + 1, k + 1), node(i, j + 1, k + 1),
-            [0, 0, 1]);
-        }
-        if (!isMat(i, j, k - 1)) {
-          face(node(i, j, k), node(i + 1, j, k), node(i + 1, j + 1, k), node(i, j + 1, k),
-            [0, 0, -1]);
+      for (let t = 0; t < OGRID_K; t++) {
+        for (let k = 0; k < nHole; k++) {
+          const kn = (k + 1) % nHole;
+          const c00 = ringGrid[t][k];
+          const c10 = ringGrid[t][kn];
+          const c11 = ringGrid[t + 1][kn];
+          const c01 = ringGrid[t + 1][k];
+          const angMid = 0.25 * (c00.rawAng + c10.rawAng + c11.rawAng + c01.rawAng);
+          const hint = {
+            x: outwardSign * Math.cos(angMid),
+            y: outwardSign * Math.sin(angMid),
+            z: 0,
+          };
+          b.addQuad(
+            cylPoint(rho, c00.ang, c00.z),
+            cylPoint(rho, c10.ang, c10.z),
+            cylPoint(rho, c11.ang, c11.z),
+            cylPoint(rho, c01.ang, c01.z),
+            hint,
+          );
         }
       }
     }
+
+    // Ruled circular bore wall between inner (a) and outer (R)
+    for (let k = 0; k < nHole; k++) {
+      const kn = (k + 1) % nHole;
+      const a0 = holeAlpha(k);
+      const a1 = holeAlpha(kn);
+      const am = holeAlpha(k + 0.5);
+      const y0 = rMesh * Math.cos(a0);
+      const z0h = zH + rMesh * Math.sin(a0);
+      const y1 = rMesh * Math.cos(a1);
+      const z1h = zH + rMesh * Math.sin(a1);
+
+      const pOut0 = cylPoint(R, toWorldAngle(Math.asin(clamp(y0 / R, -0.999, 0.999)), false), z0h);
+      const pOut1 = cylPoint(R, toWorldAngle(Math.asin(clamp(y1 / R, -0.999, 0.999)), false), z1h);
+      const pIn0 = cylPoint(a, toWorldAngle(Math.asin(clamp(y0 / a, -0.999, 0.999)), false), z0h);
+      const pIn1 = cylPoint(a, toWorldAngle(Math.asin(clamp(y1 / a, -0.999, 0.999)), false), z1h);
+
+      const hint = rotHint(0, -Math.cos(am), -Math.sin(am));
+      b.addQuad(pIn0, pOut0, pOut1, pIn1, hint);
+    }
   }
 
-  let volume = 0;
-  for (let t = 0; t < tris.length; t += 3) {
-    const i0 = tris[t] * 3;
-    const i1 = tris[t + 1] * 3;
-    const i2 = tris[t + 2] * 3;
-    const ax = positions[i0], ay = positions[i0 + 1], az = positions[i0 + 2];
-    const bx = positions[i1], by = positions[i1 + 1], bz = positions[i1 + 2];
-    const cx = positions[i2], cy = positions[i2 + 1], cz = positions[i2 + 2];
-    volume += (ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx)) / 6;
-  }
-  if (volume < 0) {
-    for (let t = 0; t < tris.length; t += 3) {
-      const tmp = tris[t + 1];
-      tris[t + 1] = tris[t + 2];
-      tris[t + 2] = tmp;
+  // Two solid side strips connecting the +X and -X O-grid boxes
+  for (const [startPhi, endPhi] of [
+    [phiBox, Math.PI - phiBox],
+    [Math.PI + phiBox, TAU - phiBox],
+  ] as const) {
+    for (let si = 0; si < STRIP_S; si++) {
+      const p0 = startPhi + ((endPhi - startPhi) * si) / STRIP_S;
+      const p1 = startPhi + ((endPhi - startPhi) * (si + 1)) / STRIP_S;
+      const a0 = norm2pi(theta0 + p0);
+      const a1 = norm2pi(theta0 + p1);
+      const am = theta0 + 0.5 * (p0 + p1);
+
+      for (let zi = 0; zi < OGRID_M; zi++) {
+        const za = z0 + ((z1 - z0) * zi) / OGRID_M;
+        const zb = z0 + ((z1 - z0) * (zi + 1)) / OGRID_M;
+
+        b.addQuad(
+          cylPoint(R, a0, za),
+          cylPoint(R, a1, za),
+          cylPoint(R, a1, zb),
+          cylPoint(R, a0, zb),
+          { x: Math.cos(am), y: Math.sin(am), z: 0 },
+        );
+        b.addQuad(
+          cylPoint(a, a0, za),
+          cylPoint(a, a1, za),
+          cylPoint(a, a1, zb),
+          cylPoint(a, a0, zb),
+          { x: -Math.cos(am), y: -Math.sin(am), z: 0 },
+        );
+      }
     }
-    volume = -volume;
   }
-  return { positions, triangles: tris, volume };
+
+  // End annuli (top always; bottom only when standalone, omitted when stitched to base tube)
+  const capAngles = getTipCollarAngles(cfg, tube, tipZ);
+  const rings: [number, number][] = opts.omitBottomCap ? [[z1, 1]] : [[z0, -1], [z1, 1]];
+  for (const [zc, sign] of rings) {
+    const hint = { x: 0, y: 0, z: sign };
+    for (let i = 0; i < capAngles.length; i++) {
+      const t0 = capAngles[i];
+      const t1 = capAngles[(i + 1) % capAngles.length];
+      b.addQuad(
+        cylPoint(R, t0, zc),
+        cylPoint(R, t1, zc),
+        cylPoint(a, t1, zc),
+        cylPoint(a, t0, zc),
+        hint,
+      );
+    }
+  }
+
+  return b.finish();
 }
 
 export function mergeMeshes(a: Mesh, b: Mesh): Mesh {

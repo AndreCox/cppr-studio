@@ -26,7 +26,7 @@ export function ExamplesModal({ onClose, onLoad }: { onClose: () => void; onLoad
         ))}
       </div>
       <div className="callout" style={{ marginTop: 14 }}>
-        Loading an example replaces the current project. Save your work from the Fabricate tab first if you want to keep it.
+        Loading an example replaces the current project. Save your work from the File menu first if you want to keep it.
       </div>
     </Modal>
   );

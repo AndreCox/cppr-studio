@@ -1,5 +1,5 @@
 import init, { solve_chain } from '../../wasm/pkg/cppr_cosserat_wasm.js';
-import type { Material, NotchResult, Project, RobotResult, SegmentConfig, SegmentResult } from '../types';
+import type { Material, NotchResult, Project, RobotResult, SegmentResult } from '../types';
 import { findMaterial } from '../materials';
 
 export type SolverMode = 'analytic' | 'cosserat';
@@ -14,6 +14,8 @@ export interface CosseratSectionResult {
   centerline: [number, number, number][];
   leader: CosseratFrame[];
   follower: CosseratFrame[];
+  /** Initial 180° flip applied to the first sub-section when starting with negative curvature. */
+  initialFlipDeg?: number;
 }
 
 export interface CosseratResult {
@@ -28,6 +30,8 @@ export interface CosseratResult {
   sections: CosseratSectionResult[];
   /** Enabled app segment ID for each entry in `sections` (repeated when a segment splits at an inflection). */
   segmentIds: string[];
+  /** Initial flip angle in degrees (0 or 180) per segment ID. */
+  initialFlipDeg?: Record<string, number>;
 }
 
 export interface CosseratOptions {
@@ -95,22 +99,6 @@ function toMaterialPayload(material: Material): MaterialPayload {
   };
 }
 
-/**
- * Converts a radial-cut arc length `g = R * theta` (in `[0, pi * R]`) into the
- * equivalent chord-cut depth `R * (1 - cos(theta))` (clamped to `[0, 2 * R]`).
- *
- * `cosserat-wasm` only implements chord-cut cross-sections, whose depth lives
- * in `[0, 2 * R]`. Projecting the radial cut edge `x = R * cos(theta)` onto
- * the chord depth axis preserves the outer-surface cut plane and guarantees a
- * valid chord depth in `[0, 2 * R]`.
- */
-export function radialArcToChordDepth(arcLengthMm: number, radiusMm: number): number {
-  if (!(radiusMm > 0) || !(arcLengthMm > 0)) return 0;
-  const theta = Math.max(0, Math.min(Math.PI, arcLengthMm / radiusMm));
-  const depth = radiusMm * (1 - Math.cos(theta));
-  return Math.max(0, Math.min(2 * radiusMm, depth));
-}
-
 function notchSign(notch: NotchResult): 1 | -1 {
   if (Math.abs(notch.kappaTarget) > 1e-12) {
     return notch.kappaTarget < 0 ? -1 : 1;
@@ -142,54 +130,6 @@ function splitNotchRuns(notches: NotchResult[]): NotchRun[] {
     }
   }
   return runs;
-}
-
-/**
- * Computes an effective single-material payload for `cosserat-wasm` when outer
- * and inner tube materials differ: Young's modulus and Poisson's ratio are
- * weighted by second moment of area (preserving combined flexural rigidity
- * `E_o * I_o + E_i * I_i`), while density is weighted by solid cross-sectional
- * area (preserving mass per unit length).
- */
-function effectiveSectionMaterial(
-  cfg: SegmentConfig,
-  runNotches: NotchResult[],
-  matOuter: Material,
-  matInner: Material,
-): MaterialPayload {
-  if (
-    matOuter.E === matInner.E &&
-    matOuter.nu === matInner.nu &&
-    matOuter.density === matInner.density
-  ) {
-    return toMaterialPayload(matOuter);
-  }
-  const rO = cfg.outerTube.od / 2;
-  const aO = Math.max(0, rO - cfg.outerTube.wall);
-  const rI = cfg.innerTube.od / 2;
-  const aI = Math.max(0, rI - cfg.innerTube.wall);
-
-  const areaO = Math.max(0, Math.PI * (rO * rO - aO * aO));
-  const areaI = Math.max(0, Math.PI * (rI * rI - aI * aI));
-  const areaSum = areaO + areaI;
-
-  const meanIO = mean(runNotches.map((n) => n.IOuter));
-  const meanII = mean(runNotches.map((n) => n.IInner));
-  const solidIO = Math.max(0, (Math.PI / 4) * (rO ** 4 - aO ** 4));
-  const solidII = Math.max(0, (Math.PI / 4) * (rI ** 4 - aI ** 4));
-  const wIO = meanIO + meanII > 1e-12 ? meanIO : solidIO;
-  const wII = meanIO + meanII > 1e-12 ? meanII : solidII;
-  const wISum = wIO + wII;
-
-  const effE = wISum > 1e-12 ? (matOuter.E * wIO + matInner.E * wII) / wISum : matOuter.E;
-  const effNu = wISum > 1e-12 ? (matOuter.nu * wIO + matInner.nu * wII) / wISum : matOuter.nu;
-  const effDensity = areaSum > 1e-12 ? (matOuter.density * areaO + matInner.density * areaI) / areaSum : matOuter.density;
-
-  return {
-    youngs_modulus_pa: effE * 1e6,
-    poisson_ratio: effNu,
-    density_kg_m3: effDensity * 1000,
-  };
 }
 
 function polylineLength(points: [number, number, number][]): number {
@@ -250,7 +190,12 @@ export function stitchCosseratSections(sections: CosseratSectionResult[]): Cosse
       followerOffset += polylineLength(section.centerline);
     }
   }
-  return { centerline, leader, follower };
+  return {
+    centerline,
+    leader,
+    follower,
+    initialFlipDeg: sections[0].initialFlipDeg,
+  };
 }
 
 /**
@@ -259,21 +204,19 @@ export function stitchCosseratSections(sections: CosseratSectionResult[]): Cosse
  * - Segments with curvature sign flips (e.g. S-curves) are split into contiguous
  *   same-sign sub-sections separated by a 180° `roll_before_deg`, and any net
  *   180° flip at the end of a segment is compensated on the next segment.
- * - Radial-cut arc lengths (`g = R * theta`) are projected to equivalent chord
- *   depths `R * (1 - cos(theta))` in `[0, 2 * R]` for the chord-only WASM solver.
+ * - Radial and chord notch depths (`gOuter`, `gInner`) and distinct `inner_material`
+ *   properties are passed natively to `cosserat-wasm`.
  * - Per-sub-section `notch_length_mm` and `uncut_length_mm` are averaged over
  *   each contiguous run.
- * - When inner and outer tube materials differ, `material` carries the I-weighted
- *   modulus/Poisson ratio and area-weighted density, and `inner_material` is
- *   included as an optional backward-compatible field.
  */
 export function buildCosseratRequest(
   project: Project,
   result: RobotResult,
   opts: CosseratOptions,
-): { request: unknown; segmentIds: string[] } {
+): { request: unknown; segmentIds: string[]; initialFlipDeg: Record<string, number> } {
   const sections: unknown[] = [];
   const segmentIds: string[] = [];
+  const initialFlipDeg: Record<string, number> = {};
   let carriedFlipDeg = 0;
 
   for (const cfg of project.segments.filter((s) => s.enabled)) {
@@ -282,6 +225,7 @@ export function buildCosseratRequest(
     if (!res || res.notches.length === 0) continue;
 
     const runs = splitNotchRuns(res.notches);
+    initialFlipDeg[cfg.id] = runs[0].sign > 0 ? 180 : 0;
     const rOuter = cfg.outerTube.od / 2;
     const rInner = cfg.innerTube.od / 2;
     const matOuter = findMaterial(project.materials, cfg.outerTube.materialId);
@@ -298,14 +242,9 @@ export function buildCosseratRequest(
       const n = run.notches.length;
       const notchLength = mean(run.notches.map((notch) => notch.h));
       const uncut = mean(run.notches.map((notch) => notch.c));
-      const endLength = rIdx === runs.length - 1 ? run.notches[n - 1].c : 0;
 
-      const depthsOuter = run.notches.map((notch) =>
-        cfg.cutType === 'radial' ? radialArcToChordDepth(notch.gOuter, rOuter) : notch.gOuter,
-      );
-      const depthsInner = run.notches.map((notch) =>
-        cfg.cutType === 'radial' ? radialArcToChordDepth(notch.gInner, rInner) : notch.gInner,
-      );
+      const depthsOuter = run.notches.map((notch) => notch.gOuter);
+      const depthsInner = run.notches.map((notch) => notch.gInner);
 
       let qShare: number;
       if (runs.length === 1) {
@@ -316,11 +255,13 @@ export function buildCosseratRequest(
         qShare = res.qDesign * (n / res.notches.length);
       }
 
-      const targetFlipDeg = run.sign < 0 ? 180 : 0;
+      // cosserat-wasm places the leader backbone on +Y_paper (+X_repo) at roll=0,
+      // which matches negative curvature (phiOuter = 0). Positive curvature
+      // (phiOuter = PI, outer backbone on -X_repo) requires a 180° base roll.
+      const targetFlipDeg = run.sign > 0 ? 180 : 0;
       const rollBeforeDeg = rIdx === 0 ? cfg.rollDeg + targetFlipDeg - carriedFlipDeg : 180;
       carriedFlipDeg = targetFlipDeg;
 
-      const material = effectiveSectionMaterial(cfg, run.notches, matOuter, matInner);
       const sectionPayload: Record<string, unknown> = {
         radius_outer_mm: rOuter,
         radius_inner_mm: rInner,
@@ -329,14 +270,14 @@ export function buildCosseratRequest(
         notch_length_mm: notchLength,
         uncut_length_mm: uncut,
         notch_count: n,
-        end_length_mm: endLength,
+        end_length_mm: 0,
+        cut_type: cfg.cutType,
         notch_depths_outer_mm: depthsOuter,
         notch_depths_inner_mm: depthsInner,
-        // The app's q is positive toward +X; the rod solver's push/pull has the
-        // opposite sign convention, so negate it here.
-        push_pull_mm: -qShare * opts.fraction,
+        // Positive q pulls the inner tube (delta_a = L - xk(0) > 0), matching solver.rs.
+        push_pull_mm: qShare * opts.fraction,
         roll_before_deg: rollBeforeDeg,
-        material,
+        material: toMaterialPayload(matOuter),
       };
       if (hasDistinctInnerMaterial) {
         sectionPayload.inner_material = toMaterialPayload(matInner);
@@ -353,12 +294,13 @@ export function buildCosseratRequest(
       gravity_m_s2: [0, 0, -9.81],
       planar: opts.planar,
       samples_per_notch: 6,
-      curvature_modes: opts.planar ? 2 : 3,
+      curvature_modes: opts.planar ? 5 : 4,
       torsion_modes: opts.planar ? 0 : 2,
       centroid_scale: opts.centroidScale ?? 1.0,
       tip_load_world: opts.tipLoadWorld ?? [0, 0, 0, 0, 0, 0],
     },
     segmentIds,
+    initialFlipDeg,
   };
 }
 
@@ -394,11 +336,17 @@ export async function solveCosserat(
     message: raw.message,
     centerline: raw.centerline,
     tip: raw.tip,
-    sections: raw.sections.map((section) => ({
-      centerline: section.centerline,
-      leader: section.leader.map(mapFrame),
-      follower: section.follower.map(mapFrame),
-    })),
+    sections: raw.sections.map((section, idx) => {
+      const segId = built.segmentIds[idx];
+      const isFirstOfSeg = segId ? built.segmentIds.indexOf(segId) === idx : false;
+      return {
+        centerline: section.centerline,
+        leader: section.leader.map(mapFrame),
+        follower: section.follower.map(mapFrame),
+        initialFlipDeg: isFirstOfSeg && segId ? built.initialFlipDeg[segId] ?? 0 : 0,
+      };
+    }),
     segmentIds: built.segmentIds,
+    initialFlipDeg: built.initialFlipDeg,
   };
 }

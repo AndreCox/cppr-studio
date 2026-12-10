@@ -1,9 +1,12 @@
 import { describe, expect, it } from 'vitest';
 import { designSegment } from '../src/core/design/segment';
-import { PAPER_NITINOL, makeSegment } from '../src/core/defaults';
+import { PAPER_NITINOL, SINGLE_ARC, makeSegment, defaultShape } from '../src/core/defaults';
 import { cloneMaterials } from '../src/core/materials';
 import { sectionProps } from '../src/core/geometry/section';
+import { compileDesiredCurve } from '../src/core/geometry/curve';
 import { solveActuation, makeNotchPair } from '../src/core/model/mechanics';
+import { designProject } from '../src/core/design/robot';
+import { buildReportHtml, notchesCsv } from '../src/core/export/report';
 
 const materials = cloneMaterials();
 
@@ -113,5 +116,53 @@ describe('nitinol paper validation design', () => {
     const unweightedAvgMass = ((outerVol + innerVol) * (matO.density + matI.density)) / 2 / 1000;
     expect(res.mass).toBeCloseTo(expectedMass, 6);
     expect(Math.abs(res.mass - unweightedAvgMass)).toBeGreaterThan(1e-3);
+  });
+
+  it('unwraps waypoint tangent angles smoothly beyond ±90° in retroflex curves', () => {
+    const retroCurve = compileDesiredCurve({
+      kind: 'waypoints',
+      preset: 'retroflex',
+      kappaMax: 0.08,
+      waypoints: [
+        { x: 0, z: 0 },
+        { x: 0.12, z: 0.35 },
+        { x: 0.45, z: 0.42 },
+        { x: 0.55, z: 0.15 }, // bends backward past 90°!
+        { x: 0.42, z: -0.05 }, // beyond ±90°!
+      ],
+    }, 60);
+    for (let i = 1; i < retroCurve.samples.length; i++) {
+      expect(Math.abs(retroCurve.samples[i].psi - retroCurve.samples[i - 1].psi)).toBeLessThan(0.5);
+    }
+  });
+
+  it('computes finite Euler buckling margin for negative target curvature', () => {
+    const negSeg = makeSegment({
+      activeLength: 60,
+      notches: 10,
+      shape: defaultShape('constant', -0.045),
+    });
+    const res = designSegment(negSeg, materials);
+    expect(res.ok).toBe(true);
+    expect(res.notches.length).toBe(10);
+    for (const n of res.notches) {
+      expect(Number.isFinite(n.bucklingRatio)).toBe(true);
+      expect(n.bucklingRatio).toBeGreaterThan(0);
+    }
+  });
+
+  it('formats CSV curvature in 1/mm and report HTML without duplicate units', () => {
+    const proj = SINGLE_ARC();
+    const robot = designProject(proj);
+    const html = buildReportHtml(proj, robot);
+    expect(html).not.toMatch(/mm mm|mm°/);
+    const csv = notchesCsv(proj, robot);
+    const lines = csv.trim().split('\n');
+    const header = lines[0].split(',');
+    const kappaIdx = header.indexOf('kappa_target_1_per_mm');
+    expect(kappaIdx).toBeGreaterThanOrEqual(0);
+    const cols = lines[1].split(',');
+    const kappaCsv = Number(cols[kappaIdx]);
+    expect(kappaCsv).toBeCloseTo(robot.segments[0].notches[0].kappaTarget, 5);
   });
 });

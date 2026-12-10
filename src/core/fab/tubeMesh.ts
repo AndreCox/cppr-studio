@@ -174,8 +174,7 @@ export function removedRegion(tube: TubeGeometry, cutType: CutType, gRaw: number
   if (c <= -R + 1e-9) return [];
   const thR = Math.acos(clamp(c / R, -1, 1));
   const outer = arc(R, -thR, thR, steps);
-  if (c >= a) {
-    // outer arc + closing chord
+  if (c >= a || c <= -a) {
     return outer;
   }
   const thA = Math.acos(clamp(c / a, -1, 1));
@@ -189,7 +188,7 @@ interface NotchGeom {
   cutAngle: number;
   thetaOuter: number;
   thetaInner: number | null;
-  c: number; // effective chord coordinate for chord cuts
+  c: number;
   g: number;
   cutType: CutType;
 }
@@ -214,7 +213,7 @@ function notchGeometry(tube: TubeGeometry, cutType: CutType, n: MeshNotch): Notc
   }
   const c = R - g;
   const thetaOuter = Math.acos(clamp(c / R, -1, 1));
-  const thetaInner = c < a ? Math.acos(clamp(c / a, -1, 1)) : null;
+  const thetaInner = c < a && c > -a ? Math.acos(clamp(c / a, -1, 1)) : null;
   return {
     z0: n.zCenter - n.h / 2,
     z1: n.zCenter + n.h / 2,
@@ -227,16 +226,53 @@ function notchGeometry(tube: TubeGeometry, cutType: CutType, n: MeshNotch): Notc
   };
 }
 
+function pushUniqueAngle(target: number[], ang: number) {
+  const aa = norm2pi(ang);
+  if (
+    !target.some(
+      (x) =>
+        Math.abs(x - aa) < 1e-7 ||
+        Math.abs(x - aa - TAU) < 1e-7 ||
+        Math.abs(aa - x - TAU) < 1e-7,
+    )
+  ) {
+    target.push(aa);
+  }
+}
+
+function findRingIndex(ring: number[], target: number): number {
+  let best = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < ring.length; i++) {
+    const d = Math.abs(ring[i] - target);
+    if (d < bestDist) {
+      bestDist = d;
+      best = i;
+    }
+  }
+  return best;
+}
+
+function sliceRing(ring: number[], t0: number, t1: number): number[] {
+  const i0 = t0 <= 1e-9 ? 0 : findRingIndex(ring, t0);
+  const i1 = t1 >= TAU - 1e-9 ? ring.length - 1 : findRingIndex(ring, t1);
+  if (i1 <= i0) return [ring[i0], ring[Math.min(ring.length - 1, i0 + 1)]];
+  return ring.slice(i0, i1 + 1);
+}
+
 /**
  * Solid mesh of a notched tube lying along +Z.
- * The transmission section is left solid; active notches are cut through the
- * wall exactly as the model describes them.
+ *
+ * Uses per-z-band angular discretization with two-pointer zipper stitching
+ * between rings so exact notch/slot angles are preserved without global mesh
+ * blowup or 5° quantization.
  */
 export function buildTubeMesh(
   tube: TubeGeometry,
   cutType: CutType,
   notches: MeshNotch[],
   totalLength: number,
+  opts: { omitTopCap?: boolean; extraTopAngles?: number[] } = {},
 ): Mesh {
   const R = tube.od / 2;
   const a = Math.max(0, tube.id / 2);
@@ -246,29 +282,10 @@ export function buildTubeMesh(
     .filter((n) => n.z0 >= -1e-9 && n.z1 <= totalLength + 1e-9 && n.z1 > n.z0 + 1e-9);
   geoms.sort((p, q) => p.z0 - q.z0);
 
-  // Angular stations: uniform fill + every notch edge.
-  const angles: number[] = [];
-  const pushAngle = (ang: number) => {
-    const aa = norm2pi(ang);
-    if (!angles.some((x) => Math.abs(x - aa) < 1e-7 || Math.abs(x - aa - TAU) < 1e-7)) {
-      angles.push(aa);
-    }
-  };
   const nFill = 72;
-  for (let i = 0; i < nFill; i++) pushAngle((TAU * i) / nFill);
-  for (const g of geoms) {
-    for (const th of [g.thetaOuter, -g.thetaOuter]) {
-      pushAngle(g.cutAngle + th);
-    }
-    if (g.thetaInner !== null) {
-      for (const th of [g.thetaInner, -g.thetaInner]) pushAngle(g.cutAngle + th);
-    }
-  }
-  angles.sort((p, q) => p - q);
-  angles.push(TAU);
+  const baseAngles: number[] = [];
+  for (let i = 0; i < nFill; i++) pushUniqueAngle(baseAngles, (TAU * i) / nFill);
 
-  // Axial stations: only the notch boundaries and the tube ends are needed.
-  // The surface is ruled, so long bands are geometrically exact.
   const zs: number[] = [0, totalLength];
   for (const g of geoms) zs.push(g.z0, g.z1);
   zs.sort((p, q) => p - q);
@@ -276,55 +293,182 @@ export function buildTubeMesh(
   for (const z of zs) {
     if (zStations.length === 0 || z - zStations[zStations.length - 1] > 1e-6) zStations.push(z);
   }
+  const zStationIndex = (zTarget: number): number => {
+    let best = 0;
+    let bestD = Infinity;
+    for (let i = 0; i < zStations.length; i++) {
+      const d = Math.abs(zStations[i] - zTarget);
+      if (d < bestD) {
+        bestD = d;
+        best = i;
+      }
+    }
+    return best;
+  };
 
-  // Slots/notches are axial bands; precompute the active features for each
-  // z band once instead of scanning every feature for every angular cell.
   const bandActive: NotchGeom[][] = [];
+  const bandAngles: number[][] = [];
   for (let zi = 0; zi < zStations.length - 1; zi++) {
     const zm = 0.5 * (zStations[zi] + zStations[zi + 1]);
-    bandActive.push(geoms.filter((g) => zm > g.z0 + 1e-9 && zm < g.z1 - 1e-9));
+    const active = geoms.filter((g) => zm > g.z0 + 1e-9 && zm < g.z1 - 1e-9);
+    bandActive.push(active);
+
+    const angs = baseAngles.slice();
+    for (const g of active) {
+      pushUniqueAngle(angs, g.cutAngle + g.thetaOuter);
+      pushUniqueAngle(angs, g.cutAngle - g.thetaOuter);
+      if (g.thetaInner !== null) {
+        pushUniqueAngle(angs, g.cutAngle + g.thetaInner);
+        pushUniqueAngle(angs, g.cutAngle - g.thetaInner);
+      } else if (g.cutType === 'chord' && g.c <= -a) {
+        pushUniqueAngle(angs, g.cutAngle + Math.PI);
+      }
+    }
+    angs.sort((p, q) => p - q);
+    angs.push(TAU);
+    bandAngles.push(angs);
   }
+
+  const ringAngles: number[][] = [];
+  const exactTop = !!(opts.omitTopCap && opts.extraTopAngles && opts.extraTopAngles.length >= 3 && bandActive[bandActive.length - 1]?.length === 0);
+  for (let zi = 0; zi < zStations.length; zi++) {
+    if (exactTop && zi === zStations.length - 1) {
+      const top = opts.extraTopAngles!.slice().sort((p, q) => p - q);
+      ringAngles.push(top);
+      continue;
+    }
+    const angs: number[] = [];
+    if (zi > 0) {
+      for (let k = 0; k < bandAngles[zi - 1].length - 1; k++) {
+        pushUniqueAngle(angs, bandAngles[zi - 1][k]);
+      }
+    }
+    if (zi < bandAngles.length) {
+      for (let k = 0; k < bandAngles[zi].length - 1; k++) {
+        pushUniqueAngle(angs, bandAngles[zi][k]);
+      }
+    }
+    angs.sort((p, q) => p - q);
+    angs.push(TAU);
+    ringAngles.push(angs);
+  }
+
   const materialAt = (theta: number, band: number, inner: boolean): boolean => {
     for (const g of bandActive[band]) {
+      if (inner && g.cutType === 'chord' && g.c <= -a) {
+        // Entire inner bore is removed across this deep chord notch.
+        return false;
+      }
       const th = inner ? g.thetaInner : g.thetaOuter;
       if (th !== null && angDist(theta, g.cutAngle) <= th) return false;
     }
     return true;
   };
 
-  // Outer and inner cylindrical surfaces
+  const cylPt = (radius: number, ang: number, z: number): Vec3 => ({
+    x: radius * Math.cos(ang),
+    y: radius * Math.sin(ang),
+    z,
+  });
+
+  // Outer and inner cylindrical surfaces via two-pointer zipper between ringAngles[zi] and ringAngles[zi+1]
   for (let zi = 0; zi < zStations.length - 1; zi++) {
     const z0 = zStations[zi];
     const z1 = zStations[zi + 1];
     if (z1 - z0 < 1e-9) continue;
-    for (let ai = 0; ai < angles.length - 1; ai++) {
-      const t0 = angles[ai];
-      const t1 = angles[ai + 1];
+    const bAngs = bandAngles[zi];
+    const botRing = ringAngles[zi];
+    const topRing = ringAngles[zi + 1];
+
+    if (exactTop && zi === zStations.length - 2) {
+      // Periodic solid band matching the exact collar angles at z = totalLength
+      const B = botRing.slice(0, -1);
+      B.push(B[0] + TAU);
+      const T = topRing.slice();
+      T.push(T[0] + TAU);
+      const emitPeriodic = (radius: number, normalSign: 1 | -1) => {
+        let ib = 0;
+        let it = 0;
+        while (ib < B.length - 1 || it < T.length - 1) {
+          const canB = ib < B.length - 1;
+          const canT = it < T.length - 1;
+          if (!canT || (canB && B[ib + 1] <= T[it + 1] + 1e-12)) {
+            const a0 = norm2pi(B[ib]);
+            const a1 = norm2pi(B[ib + 1]);
+            const at = norm2pi(T[it]);
+            const am = 0.5 * (B[ib] + B[ib + 1]);
+            b.addTri(
+              cylPt(radius, a0, z0),
+              cylPt(radius, a1, z0),
+              cylPt(radius, at, z1),
+              { x: normalSign * Math.cos(am), y: normalSign * Math.sin(am), z: 0 },
+            );
+            ib++;
+          } else {
+            const ab = norm2pi(B[ib]);
+            const t0 = norm2pi(T[it]);
+            const t1 = norm2pi(T[it + 1]);
+            const am = 0.5 * (T[it] + T[it + 1]);
+            b.addTri(
+              cylPt(radius, ab, z0),
+              cylPt(radius, t1, z1),
+              cylPt(radius, t0, z1),
+              { x: normalSign * Math.cos(am), y: normalSign * Math.sin(am), z: 0 },
+            );
+            it++;
+          }
+        }
+      };
+      emitPeriodic(R, 1);
+      if (a > 1e-6) emitPeriodic(a, -1);
+      continue;
+    }
+
+    for (let ai = 0; ai < bAngs.length - 1; ai++) {
+      const t0 = bAngs[ai];
+      const t1 = bAngs[ai + 1];
       if (t1 - t0 < 1e-9) continue;
       const tm = 0.5 * (t0 + t1);
-      if (materialAt(tm, zi, false)) {
-        const p0 = { x: R * Math.cos(t0), y: R * Math.sin(t0), z: z0 };
-        const p1 = { x: R * Math.cos(t1), y: R * Math.sin(t1), z: z0 };
-        const p2 = { x: R * Math.cos(t1), y: R * Math.sin(t1), z: z1 };
-        const p3 = { x: R * Math.cos(t0), y: R * Math.sin(t0), z: z1 };
-        const nm = { x: Math.cos(tm), y: Math.sin(tm), z: 0 };
-        b.addQuad(p0, p1, p2, p3, nm);
-      }
-      if (a > 1e-6 && materialAt(tm, zi, true)) {
-        const p0 = { x: a * Math.cos(t0), y: a * Math.sin(t0), z: z0 };
-        const p1 = { x: a * Math.cos(t1), y: a * Math.sin(t1), z: z0 };
-        const p2 = { x: a * Math.cos(t1), y: a * Math.sin(t1), z: z1 };
-        const p3 = { x: a * Math.cos(t0), y: a * Math.sin(t0), z: z1 };
-        const nm = { x: -Math.cos(tm), y: -Math.sin(tm), z: 0 };
-        b.addQuad(p0, p1, p2, p3, nm);
-      }
+      const B = sliceRing(botRing, t0, t1);
+      const T = sliceRing(topRing, t0, t1);
+
+      const emitZipper = (radius: number, normalSign: 1 | -1) => {
+        let ib = 0;
+        let it = 0;
+        while (ib < B.length - 1 || it < T.length - 1) {
+          const canB = ib < B.length - 1;
+          const canT = it < T.length - 1;
+          if (!canT || (canB && B[ib + 1] <= T[it + 1] + 1e-12)) {
+            const am = 0.5 * (B[ib] + B[ib + 1]);
+            b.addTri(
+              cylPt(radius, B[ib], z0),
+              cylPt(radius, B[ib + 1], z0),
+              cylPt(radius, T[it], z1),
+              { x: normalSign * Math.cos(am), y: normalSign * Math.sin(am), z: 0 },
+            );
+            ib++;
+          } else {
+            const am = 0.5 * (T[it] + T[it + 1]);
+            b.addTri(
+              cylPt(radius, B[ib], z0),
+              cylPt(radius, T[it + 1], z1),
+              cylPt(radius, T[it], z1),
+              { x: normalSign * Math.cos(am), y: normalSign * Math.sin(am), z: 0 },
+            );
+            it++;
+          }
+        }
+      };
+
+      if (materialAt(tm, zi, false)) emitZipper(R, 1);
+      if (a > 1e-6 && materialAt(tm, zi, true)) emitZipper(a, -1);
     }
   }
 
-  // Notch walls
+  // Notch walls & end caps
   for (const g of geoms) {
-    const zsInside = zStations.filter((z) => z > g.z0 + 1e-9 && z < g.z1 - 1e-9);
-    const zsNear = [g.z0, ...zsInside, g.z1];
+    const iz0 = zStationIndex(g.z0);
+    const iz1 = zStationIndex(g.z1);
     const ca = Math.cos(g.cutAngle);
     const sa = Math.sin(g.cutAngle);
     const to3 = (x: number, y: number, z: number): Vec3 => ({
@@ -334,20 +478,21 @@ export function buildTubeMesh(
     });
 
     if (g.cutType === 'radial') {
-      for (const side of [-1, 1]) {
-        const th = side * g.thetaOuter;
-        const dir = { x: -Math.sin(th), y: Math.cos(th) };
-        const hint = to3(side * dir.x, side * dir.y, 0);
-        for (let i = 0; i < zsNear.length - 1; i++) {
-          const z0 = zsNear[i];
-          const z1 = zsNear[i + 1];
-          const o0 = { x: R * Math.cos(th), y: R * Math.sin(th) };
-          const i0 = { x: a * Math.cos(th), y: a * Math.sin(th) };
+      for (const side of [-1, 1] as const) {
+        const thLocal = side * g.thetaOuter;
+        const targetAng = norm2pi(g.cutAngle + thLocal);
+        const dir = { x: -Math.sin(thLocal), y: Math.cos(thLocal) };
+        const hint = to3(-side * dir.x, -side * dir.y, 0);
+        for (let zi = iz0; zi < iz1; zi++) {
+          const za = zStations[zi];
+          const zb = zStations[zi + 1];
+          const angA = ringAngles[zi][findRingIndex(ringAngles[zi], targetAng)];
+          const angB = ringAngles[zi + 1][findRingIndex(ringAngles[zi + 1], targetAng)];
           b.addQuad(
-            to3(i0.x, i0.y, z0),
-            to3(o0.x, o0.y, z0),
-            to3(o0.x, o0.y, z1),
-            to3(i0.x, i0.y, z1),
+            cylPt(a, angA, za),
+            cylPt(R, angA, za),
+            cylPt(R, angB, zb),
+            cylPt(a, angB, zb),
             hint,
           );
         }
@@ -358,12 +503,14 @@ export function buildTubeMesh(
       const yA = g.thetaInner !== null ? Math.sqrt(Math.max(0, a * a - c * c)) : 0;
       const faces: [number, number][] = g.thetaInner !== null
         ? [[yA, yR], [-yR, -yA]]
-        : [[-yR, yR]];
+        : g.c <= -a
+          ? [[-yR, 0], [0, yR]]
+          : [[-yR, yR]];
       const hint = to3(1, 0, 0);
       for (const [y0, y1] of faces) {
-        for (let i = 0; i < zsNear.length - 1; i++) {
-          const za = zsNear[i];
-          const zb = zsNear[i + 1];
+        for (let zi = iz0; zi < iz1; zi++) {
+          const za = zStations[zi];
+          const zb = zStations[zi + 1];
           b.addQuad(
             to3(c, y0, za),
             to3(c, y1, za),
@@ -375,72 +522,119 @@ export function buildTubeMesh(
       }
     }
 
-    // Notch end faces. Build the removed-region polygon from the *global*
-    // angular stations so its boundary edges match the cylinder surfaces.
-    const capPoly = (): V2[] => {
-      const local = (ang: number) => {
-        let d = norm2pi(ang - g.cutAngle);
-        if (d > Math.PI) d -= TAU;
-        return d;
-      };
-      const stationsFor = (theta: number): number[] => {
-        const arr = angles
-          .filter((ang) => Math.abs(local(ang)) < theta - 1e-9)
-          .map((ang) => local(ang))
-          .sort((p, q) => p - q);
-        const out = [-theta, ...arr, theta];
-        const uniq: number[] = [];
-        for (const v of out) {
-          if (uniq.length === 0 || v - uniq[uniq.length - 1] > 1e-7) uniq.push(v);
-        }
-        return uniq;
-      };
-      const outerLocal = stationsFor(g.thetaOuter);
-      const outerPts = outerLocal.map((t) => ({
-        x: R * Math.cos(g.cutAngle + t),
-        y: R * Math.sin(g.cutAngle + t),
-      }));
-      if (cutType === 'radial') {
-        const innerPts = stationsFor(g.thetaOuter)
-          .reverse()
-          .map((t) => ({ x: a * Math.cos(g.cutAngle + t), y: a * Math.sin(g.cutAngle + t) }));
-        return [...outerPts, ...innerPts];
+    // Notch end faces using the exact ringAngles at z0 and z1.
+    const capArc = (ring: number[], center: number, theta: number): V2[] => {
+      const start = norm2pi(center - theta);
+      const span = 2 * theta;
+      const picked: { d: number; ang: number }[] = [];
+      for (let k = 0; k < ring.length - 1; k++) {
+        const ang = ring[k];
+        let d = norm2pi(ang - start);
+        if (d > TAU - 1e-6) d = 0;
+        if (d <= span + 1e-6) picked.push({ d, ang });
       }
-      if (g.thetaInner === null) return outerPts;
-      const innerPts = stationsFor(g.thetaInner)
-        .reverse()
-        .map((t) => ({ x: a * Math.cos(g.cutAngle + t), y: a * Math.sin(g.cutAngle + t) }));
-      return [...outerPts, ...innerPts];
+      picked.sort((p, q) => p.d - q.d);
+      const pts: V2[] = [];
+      for (const { ang } of picked) {
+        const pt = { x: Math.cos(ang), y: Math.sin(ang) };
+        if (pts.length === 0 || Math.hypot(pt.x - pts[pts.length - 1].x, pt.y - pts[pts.length - 1].y) > 1e-7) {
+          pts.push(pt);
+        }
+      }
+      return pts;
     };
-    const poly = capPoly();
-    if (poly.length >= 3) {
-      b.addPolygon(poly, g.z0, { x: 0, y: 0, z: 1 });
-      b.addPolygon(poly, g.z1, { x: 0, y: 0, z: -1 });
-    }
+
+    const emitCapAt = (z: number, ring: number[], hintZ: 1 | -1) => {
+      const outerUnit = capArc(ring, g.cutAngle, g.thetaOuter);
+      const outerPts = outerUnit.map((u) => ({ x: R * u.x, y: R * u.y }));
+      if (g.cutType === 'radial') {
+        const innerPts = outerUnit.slice().reverse().map((u) => ({ x: a * u.x, y: a * u.y }));
+        b.addPolygon([...outerPts, ...innerPts], z, { x: 0, y: 0, z: hintZ });
+        return;
+      }
+      if (g.thetaInner !== null) {
+        const innerUnit = capArc(ring, g.cutAngle, g.thetaInner);
+        const innerPts = innerUnit.reverse().map((u) => ({ x: a * u.x, y: a * u.y }));
+        b.addPolygon([...outerPts, ...innerPts], z, { x: 0, y: 0, z: hintZ });
+        return;
+      }
+      if (g.c <= -a && outerPts.length >= 3 && a > 1e-6) {
+        // Deep chord past the inner bore: split at (c, 0) and (cutAngle + pi) into two simple halves.
+        const midIdx = Math.floor(outerPts.length / 2);
+        const midAng = Math.atan2(outerUnit[midIdx].y, outerUnit[midIdx].x);
+        const innerCirc: V2[] = [];
+        const oppAng = norm2pi(g.cutAngle + Math.PI);
+        const startInner = norm2pi(midAng);
+        const sortedInner: { d: number; ang: number }[] = [];
+        for (let k = 0; k < ring.length - 1; k++) {
+          const ang = ring[k];
+          sortedInner.push({ d: norm2pi(ang - startInner), ang });
+        }
+        sortedInner.sort((p, q) => p.d - q.d);
+        let oppIdx = 0;
+        let oppBest = Infinity;
+        for (let k = 0; k < sortedInner.length; k++) {
+          innerCirc.push({ x: a * Math.cos(sortedInner[k].ang), y: a * Math.sin(sortedInner[k].ang) });
+          const dOpp = angDist(sortedInner[k].ang, oppAng);
+          if (dOpp < oppBest) {
+            oppBest = dOpp;
+            oppIdx = k;
+          }
+        }
+        const chordMid = { x: to3(g.c, 0, z).x, y: to3(g.c, 0, z).y };
+        const halfA = [
+          ...outerPts.slice(midIdx),
+          chordMid,
+          ...innerCirc.slice(0, oppIdx + 1).reverse(),
+        ];
+        const halfB = [
+          ...outerPts.slice(0, midIdx + 1),
+          innerCirc[0],
+          ...innerCirc.slice(oppIdx).reverse(),
+          chordMid,
+        ];
+        b.addPolygon(halfA, z, { x: 0, y: 0, z: hintZ });
+        b.addPolygon(halfB, z, { x: 0, y: 0, z: hintZ });
+        return;
+      }
+      b.addPolygon(outerPts, z, { x: 0, y: 0, z: hintZ });
+    };
+
+    if (g.z0 > 1e-9) emitCapAt(g.z0, ringAngles[iz0], 1);
+    if (g.z1 < totalLength - 1e-9) emitCapAt(g.z1, ringAngles[iz1], -1);
   }
 
-  // Tube end annuli
-  for (const [z, sign] of [[0, -1], [totalLength, 1]] as [number, number][]) {
-    for (let ai = 0; ai < angles.length - 1; ai++) {
-      const t0 = angles[ai];
-      const t1 = angles[ai + 1];
+  // Tube end annuli (respecting cuts touching the tube ends and omitTopCap)
+  const endDefs: { z: number; sign: -1 | 1; ring: number[]; band: number }[] = [
+    { z: 0, sign: -1, ring: ringAngles[0], band: 0 },
+  ];
+  if (!opts.omitTopCap) {
+    endDefs.push({
+      z: totalLength,
+      sign: 1,
+      ring: ringAngles[ringAngles.length - 1],
+      band: Math.max(0, bandActive.length - 1),
+    });
+  }
+  for (const { z, sign, ring, band } of endDefs) {
+    const hint = { x: 0, y: 0, z: sign };
+    for (let ai = 0; ai < ring.length - 1; ai++) {
+      const t0 = ring[ai];
+      const t1 = ring[ai + 1];
       if (t1 - t0 < 1e-9) continue;
-      const hint = { x: 0, y: 0, z: sign };
+      const tm = 0.5 * (t0 + t1);
+      const cutAtEnd = z === 0 ? geoms.some((g) => g.z0 <= 1e-9 && bandActive[band]?.includes(g)) : geoms.some((g) => g.z1 >= totalLength - 1e-9 && bandActive[band]?.includes(g));
+      if (cutAtEnd && !materialAt(tm, band, false)) continue;
       if (a > 1e-6) {
         b.addQuad(
-          { x: R * Math.cos(t0), y: R * Math.sin(t0), z },
-          { x: R * Math.cos(t1), y: R * Math.sin(t1), z },
-          { x: a * Math.cos(t1), y: a * Math.sin(t1), z },
-          { x: a * Math.cos(t0), y: a * Math.sin(t0), z },
+          cylPt(R, t0, z),
+          cylPt(R, t1, z),
+          cylPt(a, t1, z),
+          cylPt(a, t0, z),
           hint,
         );
       } else {
-        b.addTri(
-          { x: 0, y: 0, z },
-          { x: R * Math.cos(t0), y: R * Math.sin(t0), z },
-          { x: R * Math.cos(t1), y: R * Math.sin(t1), z },
-          hint,
-        );
+        b.addTri({ x: 0, y: 0, z }, cylPt(R, t0, z), cylPt(R, t1, z), hint);
       }
     }
   }
@@ -505,7 +699,6 @@ export function meshesToStl(
 export function meshToStl(mesh: Mesh, name: string, radius: number): string {
   return meshesToStl([{ mesh, radius }], name, { printOrientation: true });
 }
-
 
 /** Binary STL (compact, accepted by every slicer). */
 export function meshesToStlBinary(

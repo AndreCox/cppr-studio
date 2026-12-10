@@ -76,6 +76,23 @@ impl Default for Material {
     }
 }
 
+/// Notch cut geometry profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum CutType {
+    #[default]
+    Chord,
+    Radial,
+}
+
+impl CutType {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "radial" => Self::Radial,
+            _ => Self::Chord,
+        }
+    }
+}
+
 /// A section's design: geometry plus material.
 ///
 /// `notch_depths_*` are optional per-notch depths in millimetres, indexed from
@@ -86,6 +103,8 @@ impl Default for Material {
 pub struct SectionDesign {
     pub config: Config,
     pub material: Material,
+    pub inner_material: Option<Material>,
+    pub cut_type: CutType,
     /// Initial kinematic control, millimetres of push/pull. The Cosserat
     /// backend ignores it and uses `section.k.push_pull` instead.
     pub q: f64,
@@ -99,6 +118,8 @@ impl SectionDesign {
         Self {
             config,
             material,
+            inner_material: None,
+            cut_type: CutType::Chord,
             q: 0.0,
             notch_depths_outer_mm: None,
             notch_depths_inner_mm: None,
@@ -186,6 +207,11 @@ impl RobotDesign {
                         .hash(&mut hasher);
                     section.material.poisson_ratio.to_bits().hash(&mut hasher);
                     section.material.density_kg_m3.to_bits().hash(&mut hasher);
+                    let inner_mat = section.inner_material.unwrap_or(section.material);
+                    inner_mat.youngs_modulus_pa.to_bits().hash(&mut hasher);
+                    inner_mat.poisson_ratio.to_bits().hash(&mut hasher);
+                    inner_mat.density_kg_m3.to_bits().hash(&mut hasher);
+                    section.cut_type.hash(&mut hasher);
                     if let Some(depths) = &section.notch_depths_outer_mm {
                         depths.len().hash(&mut hasher);
                         for value in depths {
@@ -495,6 +521,11 @@ impl DeformedState {
                         .hash(&mut hasher);
                     section.material.poisson_ratio.to_bits().hash(&mut hasher);
                     section.material.density_kg_m3.to_bits().hash(&mut hasher);
+                    let inner_mat = section.inner_material.unwrap_or(section.material);
+                    inner_mat.youngs_modulus_pa.to_bits().hash(&mut hasher);
+                    inner_mat.poisson_ratio.to_bits().hash(&mut hasher);
+                    inner_mat.density_kg_m3.to_bits().hash(&mut hasher);
+                    section.cut_type.hash(&mut hasher);
                     section.q.to_bits().hash(&mut hasher);
                     if let Some(depths) = &section.notch_depths_outer_mm {
                         depths.len().hash(&mut hasher);

@@ -2,9 +2,22 @@ import type { Project, RobotResult } from '../types';
 import { quatFromMat, type RobotAssembly } from '../design/robot';
 import { stitchCosseratSections, type CosseratFrame, type CosseratResult, type CosseratSectionResult } from './solver';
 
-function frameMatrix(frame: CosseratFrame): [number, number, number, number, number, number, number, number, number] {
+function frameMatrix(frame: CosseratFrame, flipDeg = 0): [number, number, number, number, number, number, number, number, number] {
   const p = frame.pose;
-  return [p[0][0], p[0][1], p[0][2], p[1][0], p[1][1], p[1][2], p[2][0], p[2][1], p[2][2]];
+  const s = Math.abs(flipDeg) > 90 ? -1 : 1;
+  return [s * p[0][0], s * p[0][1], p[0][2], s * p[1][0], s * p[1][1], p[1][2], s * p[2][0], s * p[2][1], p[2][2]];
+}
+
+function polylineLength(points: [number, number, number][]): number {
+  let total = 0;
+  for (let i = 1; i < points.length; i++) {
+    total += Math.hypot(
+      points[i][0] - points[i - 1][0],
+      points[i][1] - points[i - 1][1],
+      points[i][2] - points[i - 1][2],
+    );
+  }
+  return total;
 }
 
 /** Frame position on the shared CPPR centreline (removes the centroid offset). */
@@ -80,19 +93,22 @@ export function buildCosseratAssembly(
     });
     const frames = notches.map((notch) => ({ position: notch.position, quaternion: notch.quaternion }));
     const baseFrame = section.leader[0];
+    const flipDeg = cosserat.initialFlipDeg?.[segmentId] ?? section.initialFlipDeg ?? 0;
     worldSegments.push({
       segmentId,
       points,
       tip: points[points.length - 1],
       base: baseFrame
-        ? { position: points[0], quaternion: quatFromMat(frameMatrix(baseFrame)) }
+        ? { position: points[0], quaternion: quatFromMat(frameMatrix(baseFrame, flipDeg)) }
         : { position: points[0], quaternion: [0, 0, 0, 1] },
       frames,
       notches,
     });
     if (worldShape.length === 0) worldShape.push(...points);
     else worldShape.push(...points.slice(1));
-    totalLength += points[points.length - 1][2] - points[0][2];
+    totalLength += section.leader.length > 0
+      ? section.leader[section.leader.length - 1].sMm
+      : polylineLength(points);
   });
 
   if (cosserat.centerline.length > 0) {

@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ActuationState, SegmentConfig, SegmentResult } from '../core/types';
+import type { Project, SegmentConfig, SegmentResult } from '../core/types';
 import { compileDesiredCurve, distanceToPolyline, waypointFrame } from '../core/geometry/curve';
-import { IconButton, fmt } from './ui';
+import { actuationAt } from '../core/design/robot';
+import { notchStrains } from '../core/model/mechanics';
+import { IconButton, Toggle, fmt } from './ui';
 
 interface ViewBox { x: number; y: number; w: number; h: number }
 
@@ -12,8 +14,12 @@ interface Props {
   notchIndex: number;
   onSelectNotch: (i: number) => void;
   onWaypoints: (pts: { x: number; z: number }[]) => void;
+  onBeginDrag?: () => Project;
+  onCommitDrag?: (snapshot: Project) => void;
   showFan: boolean;
   colourByStrain: boolean;
+  onToggleFan?: () => void;
+  onToggleStrain?: () => void;
 }
 
 function niceStep(target: number): number {
@@ -35,35 +41,30 @@ function strainColour(util: number): string {
   return `rgb(${Math.round(234 + (239 - 234) * u)}, ${Math.round(179 + (68 - 179) * u)}, ${Math.round(8 + (68 - 8) * u)})`;
 }
 
-function pickNearest(res: SegmentResult, fraction: number): ActuationState | null {
-  if (!res.sweep.length) return res.designState;
-  const target = fraction * res.qDesign;
-  let best = res.designState ?? res.sweep[0];
-  let bestD = best ? Math.abs(best.q - target) : Infinity;
-  for (const st of res.sweep) {
-    if (!st.converged) continue;
-    const d = Math.abs(st.q - target);
-    if (d < bestD) {
-      bestD = d;
-      best = st;
-    }
-  }
-  return best;
-}
-
 export function ShapeView(props: Props) {
-  const { cfg, res, fraction, notchIndex, onSelectNotch, onWaypoints, showFan, colourByStrain } = props;
+  const {
+    cfg, res, fraction, notchIndex, onSelectNotch, onWaypoints,
+    onBeginDrag, onCommitDrag, showFan, colourByStrain, onToggleFan, onToggleStrain,
+  } = props;
   const wrapRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
   const [size, setSize] = useState({ w: 800, h: 520 });
   const [view, setView] = useState<ViewBox>({ x: -20, y: -60, w: 80, h: 70 });
   const [dragging, setDragging] = useState<'pan' | 'handle' | null>(null);
-  const dragRef = useRef<{ pointer: { x: number; y: number }; model: { x: number; z: number }; idx?: number; offset?: { x: number; z: number }; frame?: ReturnType<typeof waypointFrame> } | null>(null);
+  const dragRef = useRef<{
+    pointer: { x: number; y: number };
+    model: { x: number; z: number };
+    idx?: number;
+    offset?: { x: number; z: number };
+    frame?: ReturnType<typeof waypointFrame>;
+    snapshot?: Project;
+    moved?: boolean;
+  } | null>(null);
   const [hoverNotch, setHoverNotch] = useState<number | null>(null);
   const lastFit = useRef<string>('');
 
   const curve = useMemo(() => compileDesiredCurve(cfg.shape, cfg.activeLength), [cfg.shape, cfg.activeLength]);
-  const state = res ? pickNearest(res, fraction) : null;
+  const state = useMemo(() => (res ? actuationAt(res, fraction) : null), [res, fraction]);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -148,7 +149,15 @@ export function ShapeView(props: Props) {
       for (let i = 1; i < frame.points.length; i++) {
         const p = frame.points[i];
         if (Math.hypot(p.x - model.x, p.z - model.z) < tol) {
-          dragRef.current = { pointer: { x: e.clientX, y: e.clientY }, model, idx: i, frame, offset: { x: p.x - model.x, z: p.z - model.z } };
+          dragRef.current = {
+            pointer: { x: e.clientX, y: e.clientY },
+            model,
+            idx: i,
+            frame,
+            offset: { x: p.x - model.x, z: p.z - model.z },
+            snapshot: onBeginDrag?.(),
+            moved: false,
+          };
           setDragging('handle');
           (e.target as Element).setPointerCapture(e.pointerId);
           return;
@@ -178,12 +187,17 @@ export function ShapeView(props: Props) {
       const rawX = rx * ca + rz * sa + f.origin.x;
       const rawZ = -rx * sa + rz * ca + f.origin.z;
       const next = cfg.shape.waypoints.map((p, i) => (i === dr.idx ? { x: rawX / cfg.activeLength, z: rawZ / cfg.activeLength } : p));
+      dr.moved = true;
       onWaypoints(next);
     }
   };
 
   const endDrag = (e: React.PointerEvent) => {
-    if (dragRef.current) {
+    const dr = dragRef.current;
+    if (dr) {
+      if (dragging === 'handle' && dr.moved && dr.snapshot) {
+        onCommitDrag?.(dr.snapshot);
+      }
       try {
         (e.currentTarget as Element).releasePointerCapture(e.pointerId);
       } catch {
@@ -275,7 +289,14 @@ export function ShapeView(props: Props) {
       const arc = state.notchArcs.find((x) => mid >= x.sStart && mid <= x.sEnd);
       let color = '#94a3b8';
       if (arc) {
-        const util = res.notches[arc.index]?.strainUtilisation ?? 0;
+        const n = res.notches[arc.index];
+        const pair = res.notchPairs?.[arc.index];
+        const kappa = state.kappas[arc.index];
+        let util = n?.strainUtilisation ?? 0;
+        if (pair && kappa !== undefined && n && n.strainUtilisation > 1e-9 && n.strainMax > 0) {
+          const epsAllow = n.strainMax / n.strainUtilisation;
+          util = notchStrains(pair, kappa).max / Math.max(1e-9, epsAllow);
+        }
         color = strainColour(util);
       }
       out.push(
@@ -396,8 +417,9 @@ export function ShapeView(props: Props) {
         <div className="legend">
           <span><span className="swatch dash" style={{ color: '#2563eb' }} />target shape</span>
           <span><span className="swatch" style={{ background: 'var(--text)' }} />model shape</span>
-          {showFan && <span className="faint">ghost = actuation sweep</span>}
-          {cfg.shape.kind === 'waypoints' && <span className="faint">drag the round handles to edit the shape</span>}
+          {onToggleFan && <Toggle label="Actuation fan" checked={showFan} onChange={onToggleFan} />}
+          {onToggleStrain && <Toggle label="Strain color" checked={colourByStrain} onChange={onToggleStrain} />}
+          {cfg.shape.kind === 'waypoints' && <span className="faint">drag handles to reshape</span>}
         </div>
         <div className="grow" />
         {colourByStrain && (

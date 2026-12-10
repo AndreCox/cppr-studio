@@ -248,6 +248,12 @@ export function cloneSegment(s: SegmentConfig, name?: string): SegmentConfig {
     outerTube: { ...s.outerTube } as TubeSpec,
     innerTube: { ...s.innerTube } as TubeSpec,
     shape: { ...s.shape, waypoints: s.shape.waypoints.map((p) => ({ ...p })) },
-    transmission: { ...s.transmission },
+    transmission: {
+      ...s.transmission,
+      coupler: s.transmission.coupler
+        ? { ...s.transmission.coupler }
+        : { enabled: false, tubes: 'outer', length: 0 },
+    },
+    tipFeature: { ...s.tipFeature },
   };
 }

@@ -35,8 +35,11 @@ export interface TipStiffnessResult {
   deflectionAngleDeg: number;
   /** Secant stiffness along the applied force: F / (Δ · n). Null for zero force or negative response. */
   effectiveStiffness: number | null;
+  /** Directional compliance along the applied force: (Δ · n) / F = 1 / effectiveStiffness. */
+  directionalCompliance: number | null;
   /** F / |Δ|. */
   overallStiffness: number | null;
+  /** Overall compliance |Δ| / F = 1 / overallStiffness. */
   compliance: number | null;
   /** Change in the distal tip frame orientation, degrees. */
   tipRotationDeg: number;
@@ -67,10 +70,23 @@ export function tipForceVector(force: TipForce): [number, number, number] {
  * renormalizing: the in-plane component has magnitude `F * cos(theta)` rather than
  * silently applying the full off-plane magnitude `F`.
  */
-export function projectTipForce(force: TipForce, plan2d: boolean): ProjectedTipForce {
+export function projectTipForce(
+  force: TipForce,
+  plan2d: boolean,
+  planeRollDeg: number | null = 0,
+): ProjectedTipForce {
   const magnitude = Math.max(0, force.magnitude);
   const rawUnit = tipForceUnit(force);
-  const projected: [number, number, number] = plan2d ? [rawUnit[0], 0, rawUnit[2]] : rawUnit;
+  let projected: [number, number, number];
+  if (plan2d && planeRollDeg !== null) {
+    const phi = rad(planeRollDeg);
+    const cx = Math.cos(phi);
+    const sy = Math.sin(phi);
+    const inPlane = rawUnit[0] * cx + rawUnit[1] * sy;
+    projected = [inPlane * cx, inPlane * sy, rawUnit[2]];
+  } else {
+    projected = rawUnit;
+  }
   const inPlaneScale = Math.hypot(...projected);
   if (inPlaneScale <= 1e-9) {
     return {
@@ -133,7 +149,18 @@ export async function solveTipStiffness(
   opts: TipStiffnessOptions,
 ): Promise<TipStiffnessResult> {
   const force = { ...opts.force, magnitude: Math.max(0, opts.force.magnitude) };
-  const { forceUnit, forceVector, appliedMagnitude } = projectTipForce(force, opts.plan2d);
+  const enabled = project.segments.filter((s) => s.enabled);
+  const singleOrCoplanarRoll =
+    enabled.length === 0
+      ? 0
+      : enabled.every((s) => Math.abs((((s.rollDeg - enabled[0].rollDeg) % 180) + 180) % 180) < 1e-6)
+        ? enabled[0].rollDeg
+        : null;
+  const { forceUnit, forceVector, appliedMagnitude } = projectTipForce(
+    force,
+    opts.plan2d,
+    singleOrCoplanarRoll,
+  );
   const base: CosseratOptions = {
     fraction: opts.fraction,
     gravityEnabled: opts.gravityEnabled,
@@ -160,6 +187,7 @@ export async function solveTipStiffness(
     ? (Math.acos(Math.max(-1, Math.min(1, along / displacementMagnitude))) * 180) / Math.PI
     : 0;
   const effectiveStiffness = appliedMagnitude > 1e-12 && along > 1e-9 ? appliedMagnitude / along : null;
+  const directionalCompliance = effectiveStiffness !== null ? 1 / effectiveStiffness : null;
   const overallStiffness = appliedMagnitude > 1e-12 && displacementMagnitude > 1e-9 ? appliedMagnitude / displacementMagnitude : null;
   const compliance = appliedMagnitude > 1e-12 && displacementMagnitude > 1e-9 ? displacementMagnitude / appliedMagnitude : null;
   const converged = baseline.converged && loaded.converged;
@@ -177,6 +205,7 @@ export async function solveTipStiffness(
     displacementMagnitude,
     deflectionAngleDeg,
     effectiveStiffness,
+    directionalCompliance,
     overallStiffness,
     compliance,
     tipRotationDeg: tipRotationDeg(baseline, loaded),

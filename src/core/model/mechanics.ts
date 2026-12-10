@@ -255,6 +255,14 @@ function residuals(notches: NotchPair[], active: number[], vars: SolveVars, q: n
   return F;
 }
 
+function scaledNorm(F: number[], rowScales: number[]): number {
+  let norm = 0;
+  for (let i = 0; i < F.length; i++) {
+    norm = Math.max(norm, Math.abs(F[i]) / rowScales[i]);
+  }
+  return norm;
+}
+
 function tryNewton(
   notches: NotchPair[],
   active: number[],
@@ -267,7 +275,11 @@ function tryNewton(
     lockedFirst: initial.lockedFirst,
   };
   const nv = active.length + 1;
-  const scale = Math.max(1e-4, Math.abs(q) + 1e-3);
+  const rowScales: number[] = active.map((j) => {
+    const n = notches[j];
+    return Math.max(1e-9, (n.EIOuter + n.EIInner) * n.kappaClamp);
+  });
+  rowScales.push(Math.max(1e-3, Math.abs(q)));
   // kappa_o bounds corresponding to the centreline self-contact limit in each
   // direction. These bounds also keep the 1 − d·kappa_o denominator positive.
   const kLo: number[] = [];
@@ -291,44 +303,27 @@ function tryNewton(
   let best = Infinity;
   for (let iter = 0; iter < 80; iter++) {
     const F0 = residuals(notches, active, vars, q);
-    let norm = 0;
-    for (let i = 0; i < F0.length - 1; i++) norm = Math.max(norm, Math.abs(F0[i]));
-    norm = Math.max(norm, Math.abs(F0[F0.length - 1]) / scale);
+    const norm = scaledNorm(F0, rowScales);
     if (norm < 1e-7) return { vars, ok: true, residual: norm };
     best = Math.min(best, norm);
 
-    // numerical Jacobian
-    const J: number[][] = [];
-    const base = residuals(notches, active, vars, q);
-    for (let c = 0; c < nv; c++) {
-      const v2: SolveVars = { kappaO: vars.kappaO.slice(), tau: vars.tau, lockedFirst: vars.lockedFirst };
-      let hstep: number;
-      if (c < active.length) {
-        const j = active[c];
-        hstep = 1e-8;
-        v2.kappaO[j] += hstep;
-        hstep = 1e-8;
-      } else {
-        hstep = 1e-7;
-        v2.tau += hstep;
-      }
-      const Fp = residuals(notches, active, v2, q);
-      const col: number[] = [];
-      for (let r = 0; r < nv; r++) col.push((Fp[r] - base[r]) / hstep);
-      J.push(col);
+    // Exact analytic arrow Jacobian, nondimensionalized by rowScales
+    const A: number[][] = Array.from({ length: nv }, () => new Array(nv).fill(0));
+    const rhs: number[] = new Array(nv).fill(0);
+    for (let r = 0; r < active.length; r++) {
+      const j = active[r];
+      const n = notches[j];
+      const ko = vars.kappaO[j];
+      const den = 1 - n.d * ko;
+      const dki = den > 1e-9 ? 1 / (den * den) : 0;
+      const sc = rowScales[r];
+      A[r][r] = (-n.EIOuter - n.EIInner * dki) / sc;
+      A[r][active.length] = n.d / sc;
+      rhs[r] = -F0[r] / sc;
+      A[active.length][r] = (n.d * n.h) / rowScales[active.length];
     }
-    // J is column-major-ish: build row matrix
-    const A: number[][] = [];
-    for (let r = 0; r < nv; r++) {
-      const row: number[] = [];
-      for (let c = 0; c < nv; c++) {
-        let val = J[c][r];
-        if (r === nv - 1) val /= scale;
-        row.push(val);
-      }
-      A.push(row);
-    }
-    const rhs = base.map((v, r) => (r === nv - 1 ? -v / scale : -v));
+    rhs[active.length] = -F0[active.length] / rowScales[active.length];
+
     const dx = solveLinear(A, rhs);
     if (!dx) return { vars, ok: false, residual: best };
     // line search
@@ -344,9 +339,7 @@ function tryNewton(
       }
       trial.tau = Math.max(tauLo, Math.min(tauHi, vars.tau + alpha * dx[active.length]));
       const Ft = residuals(notches, active, trial, q);
-      let nt = 0;
-      for (let i = 0; i < Ft.length - 1; i++) nt = Math.max(nt, Math.abs(Ft[i]));
-      nt = Math.max(nt, Math.abs(Ft[Ft.length - 1]) / scale);
+      const nt = scaledNorm(Ft, rowScales);
       if (nt < norm * (1 - 1e-6) || nt < 1e-7) {
         vars.kappaO = trial.kappaO;
         vars.tau = trial.tau;
@@ -367,9 +360,7 @@ function tryNewton(
     }
   }
   const F = residuals(notches, active, vars, q);
-  let norm = 0;
-  for (let i = 0; i < F.length - 1; i++) norm = Math.max(norm, Math.abs(F[i]));
-  norm = Math.max(norm, Math.abs(F[F.length - 1]) / scale);
+  const norm = scaledNorm(F, rowScales);
   return { vars, ok: norm < 1e-6, residual: norm };
 }
 
@@ -485,9 +476,12 @@ export function solveActuation(
     }
   }
   const F = residuals(notches, active, solved, target);
-  let norm = 0;
-  for (let i = 0; i < F.length - 1; i++) norm = Math.max(norm, Math.abs(F[i]));
-  norm = Math.max(norm, Math.abs(F[F.length - 1]) / Math.max(1e-4, Math.abs(target)));
+  const rowScales = active.map((j) => {
+    const n = notches[j];
+    return Math.max(1e-9, (n.EIOuter + n.EIInner) * n.kappaClamp);
+  });
+  rowScales.push(Math.max(1e-3, Math.abs(target)));
+  const norm = scaledNorm(F, rowScales);
   const state = evaluateState(notches, active, solved, target, norm < 1e-5);
   if (!state.converged) state.note = 'Actuation is outside the smooth workspace (notch contact)';
   return state;

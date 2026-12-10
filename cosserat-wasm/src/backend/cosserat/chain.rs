@@ -251,7 +251,24 @@ impl ChainSolver {
                     attempts += 1;
                     current = stepped_attempt.x.clone();
                     let converged = stepped_attempt.converged;
-                    last = Some(stepped_attempt);
+                    last = Some(if !converged && fraction < 1.0 {
+                        let evaluation = self.evaluate_chain(
+                            &stepped_attempt.x,
+                            base_pose,
+                            roll_rad,
+                            targets_m,
+                            tip_load_world,
+                            gravity_world,
+                        );
+                        ChainAttempt {
+                            converged: false,
+                            iterations: stepped_attempt.iterations,
+                            x: stepped_attempt.x,
+                            evaluation,
+                        }
+                    } else {
+                        stepped_attempt
+                    });
                     if !converged {
                         break;
                     }
@@ -298,7 +315,24 @@ impl ChainSolver {
                     attempts += 1;
                     current = stepped_attempt.x.clone();
                     let converged = stepped_attempt.converged;
-                    robust = Some(stepped_attempt);
+                    robust = Some(if !converged && fraction < 1.0 {
+                        let evaluation = self.evaluate_chain(
+                            &stepped_attempt.x,
+                            base_pose,
+                            roll_rad,
+                            targets_m,
+                            tip_load_world,
+                            gravity_world,
+                        );
+                        ChainAttempt {
+                            converged: false,
+                            iterations: stepped_attempt.iterations,
+                            x: stepped_attempt.x,
+                            evaluation,
+                        }
+                    } else {
+                        stepped_attempt
+                    });
                     if !converged {
                         break;
                     }
@@ -1101,5 +1135,116 @@ mod tests {
         assert!(scale.length_m > 0.0 && scale.length_m.is_finite());
         assert!((scale.moment_n_m * scale.length_m - scale.stiffness_n_m2).abs() < 1e-12);
         assert!((scale.force_n * scale.length_m - scale.moment_n_m).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zero_gravity_s_curve_has_zero_base_reaction_and_matches_standalone_first_section() {
+        let make_half = || {
+            SectionDesign::new(
+                Config::new(3.0, 1.5, 1.0, 1.0, 5.0, 2.0, 5.0, 5.0, 8, 0.0),
+                Material::PLA,
+            )
+        };
+        let single_design = RobotDesign::new(
+            BasePose::default(),
+            vec![ModuleDesign::Section(make_half())],
+        );
+        let s_curve_design = RobotDesign::new(
+            BasePose::default(),
+            vec![
+                ModuleDesign::Section(make_half()),
+                ModuleDesign::Roll(RollDesign { angle_deg: 180.0 }),
+                ModuleDesign::Section(make_half()),
+            ],
+        );
+
+        let mut single_chain = ChainSolver::new(&single_design, settings(true)).unwrap();
+        let mut s_chain = ChainSolver::new(&s_curve_design, settings(true)).unwrap();
+
+        let single_sol = single_chain
+            .solve(
+                &base_pose_for_design(&single_design),
+                &[],
+                &[-3e-3],
+                &Vector6::zeros(),
+                &Vector3::zeros(),
+            )
+            .unwrap();
+        let s_sol = s_chain
+            .solve(
+                &base_pose_for_design(&s_curve_design),
+                &[std::f64::consts::PI],
+                &[-3e-3, -3e-3],
+                &Vector6::zeros(),
+                &Vector3::zeros(),
+            )
+            .unwrap();
+        assert!(single_sol.converged);
+        assert!(s_sol.converged);
+
+        let single_centerline = single_sol.sections[0].centerline_paper();
+        let s_first_centerline = s_sol.sections[0].centerline_paper();
+        let single_tip = single_centerline.last().unwrap();
+        let s_first_tip = s_first_centerline.last().unwrap();
+        assert!(
+            s_sol.sections[1].base_reaction.norm() < 1e-7,
+            "expected zero base reaction under zero gravity/load, got {:?}",
+            s_sol.sections[1].base_reaction
+        );
+        for axis in 0..3 {
+            assert!(
+                (single_tip[axis] - s_first_tip[axis]).abs() < 1e-3,
+                "first section tip drifted under zero-load distal section: {single_tip:?} vs {s_first_tip:?}"
+            );
+        }
+        // Symmetric S-curve with equal lengths/actuation doubles the lateral offset
+        // and returns the tip tangent parallel to the axial +X axis.
+        let expected_y = 2.0 * s_first_tip[1];
+        assert!(
+            (s_sol.tip_pose.translation[1] - expected_y).abs() < 2e-3,
+            "S-curve lateral offset mismatch: {:?} vs expected {expected_y}",
+            s_sol.tip_pose.translation
+        );
+        let tip_tangent = s_sol.tip_pose.rotation * Vector3::x();
+        assert!(
+            (tip_tangent[0] - 1.0).abs() < 1e-2 && tip_tangent[1].abs() < 5e-2,
+            "S-curve tip tangent did not return parallel to +X: {tip_tangent:?}"
+        );
+    }
+
+    #[test]
+    fn bent_rod_tip_load_produces_positive_work() {
+        let design = single_design();
+        let mut chain = ChainSolver::new(
+            &design,
+            SolverSettings {
+                planar: true,
+                curvature_modes: 5,
+                torsion_modes: 0,
+                samples_per_notch: 4,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let base_pose = base_pose_for_design(&design);
+        let baseline = chain
+            .solve(&base_pose, &[], &[-6e-3], &Vector6::zeros(), &Vector3::zeros())
+            .unwrap();
+        assert!(baseline.converged);
+        let base_tip = baseline.tip_pose.translation;
+
+        for (fx, fy) in [(0.0, 0.5), (0.5, 0.0), (0.0, -0.5), (-0.5, 0.0)] {
+            let wrench = Vector6::new(0.0, 0.0, 0.0, fx, fy, 0.0);
+            let loaded = chain
+                .solve(&base_pose, &[], &[-6e-3], &wrench, &Vector3::zeros())
+                .unwrap();
+            assert!(loaded.converged, "did not converge for ({fx}, {fy})");
+            let delta = loaded.tip_pose.translation - base_tip;
+            let work = fx * delta[0] + fy * delta[1];
+            assert!(
+                work > 1e-4,
+                "expected positive work for ({fx}, {fy}), got {work}, delta={delta:?}"
+            );
+        }
     }
 }

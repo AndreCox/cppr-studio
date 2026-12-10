@@ -31,8 +31,6 @@ use kinematics::{
 };
 use solver::SolverSettings;
 
-const PUSH_PULL_LIMIT_MM: f64 = 20.0;
-
 /// The Cosserat backend. It keeps the assembled chain and its warm start between
 /// solves so repeated control changes do not rebuild the geometry.
 #[derive(Debug, Clone)]
@@ -325,7 +323,7 @@ fn control_descriptors(design: &RobotDesign) -> Vec<ControlDescriptor> {
     for (index, section) in design.sections().enumerate() {
         let length_mm = section.config.segments.max(1) as f64
             * (section.config.notch_length + section.config.uncut_length) as f64;
-        let limit = PUSH_PULL_LIMIT_MM.min((length_mm * 0.2).max(1.0));
+        let limit = (length_mm * 0.95).max(1.0);
         controls.push(ControlDescriptor::new(
             format!("section.{index}.push_pull"),
             format!("Section {index} push/pull"),

@@ -1,6 +1,7 @@
 import { sectionProps } from '../geometry/section';
 import type { SegmentConfig, SegmentResult, TubeSpec } from '../types';
 import { norm2pi } from './build';
+import { resolveTipFeature } from './tipFeature';
 import { transmissionDesign } from './transmission';
 
 export interface CutRegion {
@@ -59,6 +60,7 @@ function tubeGeom(t: TubeSpec) {
 
 function wrapRegions(centerU: number, halfArc: number, circ: number, z0: number, z1: number, kind: CutRegion['kind']): CutRegion[] {
   const width = Math.min(circ, Math.max(0, 2 * halfArc));
+  if (width <= 1e-6) return [];
   if (width >= circ - 1e-6) return [{ u0: 0, u1: circ, z0, z1, kind }];
   const start = ((centerU - width / 2) % circ + circ) % circ;
   const end = start + width;
@@ -152,9 +154,11 @@ export function buildLaserPatterns(cfg: SegmentConfig, res: SegmentResult, inclu
       (coupler?.enabled && (coupler.tubes === 'both' || coupler.tubes === t.tube) ? solidEnd : 0);
     const activeStart = cfg.transmission.length + leadIn + extension;
     const total = activeStart + res.activeTubeLength;
-    const tipExtension = cfg.tipFeature?.enabled ? Math.max(0, cfg.tipFeature.extension) : 0;
+    const tipResolved = resolveTipFeature(cfg.tipFeature, geom, total);
+    const tipExtension = tipResolved ? tipResolved.extension : 0;
     const regions: CutRegion[] = [];
     res.notches.forEach((n, i) => {
+      if (t.g(i) <= 1e-6) return;
       const sec = sectionProps(geom, cfg.cutType, t.g(i));
       const halfArc = R * sec.theta;
       const cutAngle = norm2pi(t.phi(i) - Math.PI);
@@ -165,15 +169,15 @@ export function buildLaserPatterns(cfg: SegmentConfig, res: SegmentResult, inclu
     const tr = transmissionRegions(cfg, R, includeTransmission, t.tube, extension);
     const notes = [...tr.notes];
     const holes: PatternHole[] = [];
-    if (tipExtension > 0) {
-      const holeZ = total + tipExtension - cfg.tipFeature.holeDistance;
-      const holeAngle = (cfg.tipFeature.angleDeg * Math.PI) / 180;
+    if (tipResolved) {
+      const holeZ = tipResolved.zH;
+      const holeAngle = tipResolved.angleRad;
       for (const off of [0, Math.PI]) {
-        holes.push({ u: norm2pi(holeAngle + off) * R, z: holeZ, diameter: cfg.tipFeature.holeDiameter });
+        holes.push({ u: norm2pi(holeAngle + off) * R, z: holeZ, diameter: tipResolved.holeDiameter });
       }
       notes.push(
-        `Tip cross-pin: Ø${cfg.tipFeature.holeDiameter.toFixed(2)} mm hole ${cfg.tipFeature.holeDistance.toFixed(1)} mm from the ` +
-          `extended tip, two openings 180° apart. Cut both circles on each tube.`,
+        `Tip cross-pin: Ø${tipResolved.holeDiameter.toFixed(2)} mm hole ${tipResolved.holeDistance.toFixed(1)} mm from the ` +
+          `extended tip, two openings 180° apart. Cut both openings on each tube.`,
       );
     }
     if (extension > 0) {
@@ -203,7 +207,7 @@ export function buildLaserPatterns(cfg: SegmentConfig, res: SegmentResult, inclu
       activeEnd: total,
       regions: all,
       holes,
-      meta: { ...tr.meta, cutCount: tr.meta.cutCount + holes.length },
+      meta: { ...tr.meta, cutCount: tr.meta.cutCount + regions.length + holes.length },
       notes,
     });
   }
@@ -260,6 +264,86 @@ export function regionPath(region: CutRegion): string {
   return `M ${region.u0.toFixed(3)} ${region.z0.toFixed(3)} h ${w.toFixed(3)} v ${h.toFixed(3)} h ${(-w).toFixed(3)} z`;
 }
 
+function clipPolyToStrip(pts: { u: number; z: number }[], uMin: number, uMax: number): { u: number; z: number }[] {
+  const clipHalf = (poly: { u: number; z: number }[], keep: (p: { u: number; z: number }) => boolean, intersect: (a: { u: number; z: number }, b: { u: number; z: number }) => { u: number; z: number }) => {
+    if (poly.length === 0) return [];
+    const out: { u: number; z: number }[] = [];
+    for (let i = 0; i < poly.length; i++) {
+      const cur = poly[i];
+      const prev = poly[(i + poly.length - 1) % poly.length];
+      const curIn = keep(cur);
+      const prevIn = keep(prev);
+      if (curIn) {
+        if (!prevIn) out.push(intersect(prev, cur));
+        out.push(cur);
+      } else if (prevIn) {
+        out.push(intersect(prev, cur));
+      }
+    }
+    return out;
+  };
+  let poly = clipHalf(
+    pts,
+    (p) => p.u >= uMin - 1e-9,
+    (a, b) => {
+      const t = (uMin - a.u) / (b.u - a.u || 1);
+      return { u: uMin, z: a.z + t * (b.z - a.z) };
+    },
+  );
+  poly = clipHalf(
+    poly,
+    (p) => p.u <= uMax + 1e-9,
+    (a, b) => {
+      const t = (uMax - a.u) / (b.u - a.u || 1);
+      return { u: uMax, z: a.z + t * (b.z - a.z) };
+    },
+  );
+  return poly;
+}
+
+/**
+ * Exact unrolled cylinder–cylinder intersection curves for a cross-pin hole
+ * of `diameter` through a tube of outer `radius`, wrapped across the u=0/circ seam.
+ */
+export function unrolledHolePolygons(
+  hole: PatternHole,
+  radius: number,
+  circumference: number,
+  steps = 48,
+): { u: number; z: number }[][] {
+  if (!(radius > 0) || !(hole.diameter > 0)) return [];
+  const rEff = Math.min(hole.diameter / 2, radius * 0.999);
+  const raw: { u: number; z: number }[] = [];
+  for (let i = 0; i < steps; i++) {
+    const a = (TAU * i) / steps;
+    const y = rEff * Math.cos(a);
+    const z = hole.z + rEff * Math.sin(a);
+    const du = radius * Math.asin(Math.max(-1, Math.min(1, y / radius)));
+    raw.push({ u: hole.u + du, z });
+  }
+  const out: { u: number; z: number }[][] = [];
+  for (const shift of [-circumference, 0, circumference]) {
+    const shifted = raw.map((p) => ({ u: p.u + shift, z: p.z }));
+    const minU = Math.min(...shifted.map((p) => p.u));
+    const maxU = Math.max(...shifted.map((p) => p.u));
+    if (maxU <= 1e-6 || minU >= circumference - 1e-6) continue;
+    const clipped = minU >= 0 && maxU <= circumference ? shifted : clipPolyToStrip(shifted, 0, circumference);
+    if (clipped.length >= 3) out.push(clipped);
+  }
+  return out;
+}
+
+export function holePolygonsToSvgPaths(holes: PatternHole[], radius: number, circumference: number): string[] {
+  const paths: string[] = [];
+  for (const h of holes) {
+    for (const poly of unrolledHolePolygons(h, radius, circumference)) {
+      const d = poly.map((pt, idx) => `${idx === 0 ? 'M' : 'L'} ${pt.u.toFixed(3)} ${pt.z.toFixed(3)}`).join(' ') + ' Z';
+      paths.push(d);
+    }
+  }
+  return paths;
+}
+
 export function patternToSvg(
   patterns: TubePattern[],
   title: string,
@@ -292,8 +376,8 @@ export function patternToSvg(
     for (const r of p.regions) {
       body.push(`<path d="${regionPath(r)}" />`);
     }
-    for (const h of p.holes) {
-      body.push(`<circle cx="${(h.u).toFixed(3)}" cy="${(h.z).toFixed(3)}" r="${(h.diameter / 2).toFixed(3)}" />`);
+    for (const d of holePolygonsToSvgPaths(p.holes, p.radius, p.circumference)) {
+      body.push(`<path d="${d}" />`);
     }
     body.push('</g>');
     // z dimension
@@ -306,7 +390,7 @@ export function patternToSvg(
   }
   body.push(`<g font-family="Helvetica, Arial, sans-serif" font-size="2.8" fill="#475569">`);
   let ly = layout.height - margin + 2;
-  body.push(`<text x="${margin}" y="${ly}">Legend: <tspan fill="#e11d48">active CPPR notch</tspan> · <tspan fill="#94a3b8">transmission flex slot</tspan> · shaded band = active (bending) section.</text>`);
+  body.push(`<text x="${margin}" y="${ly}">Legend: <tspan fill="#ff0000">CUT layer</tspan> (active notches, transmission slots, cross-pin holes) · shaded band = active (bending) section.</text>`);
   body.push(`<text x="${margin}" y="${ly + 4}">Cut only the red CUT layer. Rectangles are outlines on the unrolled outer surface; for radial-notch designs the laser cuts them through the wall. Chord (milled) designs need a 4-axis cut or printing.</text>`);
   body.push(`</g>`);
   return [
@@ -325,26 +409,33 @@ export function patternToDxf(patterns: TubePattern[]): string {
     lines.push(String(val));
   };
   p(0, 'SECTION'); p(2, 'HEADER');
+  p(9, '$ACADVER'); p(1, 'AC1015');
   p(9, '$INSUNITS'); p(70, 4);
   p(9, '$EXTMIN'); p(10, 0); p(20, 0); p(30, 0);
   p(9, '$EXTMAX'); p(10, layout.width); p(20, layout.height); p(30, 0);
   p(0, 'ENDSEC');
   p(0, 'SECTION'); p(2, 'TABLES');
+  p(0, 'TABLE'); p(2, 'LTYPE'); p(70, 1);
+  p(0, 'LTYPE'); p(2, 'CONTINUOUS'); p(70, 0); p(3, 'Solid line'); p(72, 65); p(73, 0); p(40, 0.0);
+  p(0, 'ENDTAB');
   p(0, 'TABLE'); p(2, 'LAYER'); p(70, 2);
   p(0, 'LAYER'); p(2, 'CUT'); p(70, 0); p(62, 1); p(6, 'CONTINUOUS');
   p(0, 'LAYER'); p(2, 'REF'); p(70, 0); p(62, 8); p(6, 'CONTINUOUS');
   p(0, 'ENDTAB');
   p(0, 'ENDSEC');
   p(0, 'SECTION'); p(2, 'ENTITIES');
-  const emitRect = (x0: number, y0: number, x1: number, y1: number, layer: string) => {
-    const pts = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
-    for (let i = 0; i < 4; i++) {
-      const a = pts[i];
-      const b = pts[(i + 1) % 4];
-      p(0, 'LINE'); p(8, layer);
-      p(10, a[0].toFixed(4)); p(20, (layout.height - a[1]).toFixed(4)); p(30, 0);
-      p(11, b[0].toFixed(4)); p(21, (layout.height - b[1]).toFixed(4)); p(31, 0);
+  const emitPoly = (pts: { x: number; y: number }[], layer: string) => {
+    if (pts.length < 3) return;
+    p(0, 'LWPOLYLINE'); p(8, layer);
+    p(90, pts.length);
+    p(70, 1);
+    for (const pt of pts) {
+      p(10, pt.x.toFixed(4));
+      p(20, (layout.height - pt.y).toFixed(4));
     }
+  };
+  const emitRect = (x0: number, y0: number, x1: number, y1: number, layer: string) => {
+    emitPoly([{ x: x0, y: y0 }, { x: x1, y: y0 }, { x: x1, y: y1 }, { x: x0, y: y1 }], layer);
   };
   for (const panel of layout.panels) {
     const { x, y, width, height } = panel;
@@ -353,9 +444,9 @@ export function patternToDxf(patterns: TubePattern[]): string {
       emitRect(x + r.u0, y + r.z0, x + r.u1, y + r.z1, 'CUT');
     }
     for (const h of panel.pattern.holes) {
-      p(0, 'CIRCLE'); p(8, 'CUT');
-      p(10, (x + h.u).toFixed(4)); p(20, (layout.height - (y + h.z)).toFixed(4)); p(30, 0);
-      p(40, (h.diameter / 2).toFixed(4));
+      for (const poly of unrolledHolePolygons(h, panel.pattern.radius, panel.pattern.circumference)) {
+        emitPoly(poly.map((pt) => ({ x: x + pt.u, y: y + pt.z })), 'CUT');
+      }
     }
   }
   p(0, 'ENDSEC');

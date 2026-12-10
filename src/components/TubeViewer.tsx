@@ -273,6 +273,7 @@ interface ViewerState {
   camera: THREE.PerspectiveCamera;
   controls: OrbitControls;
   content: THREE.Group;
+  grid: THREE.GridHelper | null;
   fit: () => void;
 }
 
@@ -369,7 +370,7 @@ function TubeCanvas({ fab, cfg, tube, autoRotate, fitNonce, focusTip, onError, t
     });
     ro.observe(mount);
 
-    stateRef.current = { renderer, scene, camera, controls, content, fit };
+    stateRef.current = { renderer, scene, camera, controls, content, grid, fit };
 
     return () => {
       cancelAnimationFrame(raf);
@@ -451,6 +452,26 @@ function TubeCanvas({ fab, cfg, tube, autoRotate, fitNonce, focusTip, onError, t
     if (!state) return;
     state.controls.autoRotate = autoRotate;
   }, [autoRotate]);
+
+  useEffect(() => {
+    const state = stateRef.current;
+    if (!state) return;
+    const dark = theme === 'dark';
+    if (state.grid) {
+      state.scene.remove(state.grid);
+      state.grid.geometry.dispose();
+      const gm = state.grid.material;
+      if (Array.isArray(gm)) gm.forEach((m) => m.dispose());
+      else gm.dispose();
+    }
+    const nextGrid = new THREE.GridHelper(600, 60, dark ? 0x2b3d59 : 0xc7d2e2, dark ? 0x17253a : 0xe2e8f0);
+    nextGrid.rotation.x = Math.PI / 2;
+    (nextGrid.material as THREE.Material).transparent = true;
+    (nextGrid.material as THREE.Material).opacity = 0.5;
+    nextGrid.position.z = -0.02;
+    state.grid = nextGrid;
+    state.scene.add(nextGrid);
+  }, [theme]);
 
   return <div ref={mountRef} className="tube-canvas" />;
 }

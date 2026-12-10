@@ -11,6 +11,7 @@ import {
 } from '../core/cosserat/compare';
 import { solveCosserat, type CosseratResult } from '../core/cosserat/solver';
 import { Button, Icon, Toggle } from './ui';
+import { ActuationBar } from './ActuationBar';
 
 interface Props {
   project: Project;
@@ -351,21 +352,7 @@ export function CompareView({ project, result, selected, res, fraction, onFracti
             Selected section vs the analytic notch model vs the Cosserat rod solver. Planar is automatic; full 3D is on demand.
           </p>
         </div>
-        <div className="compare-actuation" title="Actuation preview for all model curves">
-          <span className="lbl">Actuation</span>
-          <input
-            className="range"
-            type="range"
-            min={-0.6}
-            max={1.2}
-            step={0.15}
-            value={fraction}
-            onChange={(e) => onFraction(Number(e.target.value))}
-            aria-label="Comparison actuation preview"
-          />
-          <span className="val">{res ? `${(res.qDesign * fraction).toFixed(2)} mm` : '—'}</span>
-          <button type="button" className="btn xs ghost" onClick={() => onFraction(1)} title="Return to the design actuation">Design</button>
-        </div>
+        <ActuationBar fraction={fraction} onChange={onFraction} res={res} label="Actuation" />
         <div className="compare-actions">
           <Button size="sm" icon={three ? 'rotate' : 'play'} onClick={runFull3D} disabled={!res || !result.ok || threePending}>
             {threePending ? 'Solving full 3D…' : three ? 'Refresh full 3D' : 'Run full 3D'}

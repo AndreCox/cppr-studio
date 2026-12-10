@@ -1,636 +1,964 @@
-import { useMemo, useState } from 'react';
-import type { Material, Project, SegmentConfig, SegmentResult } from '../core/types';
-import { compileDesiredCurve, waypointsFromCurve } from '../core/geometry/curve';
+import { useEffect, useState } from 'react';
+import type {
+  CutType,
+  Material,
+  Project,
+  SegmentConfig,
+  SegmentResult,
+  ShapePreset,
+  TransmissionPattern,
+} from '../core/types';
+import type { TipForce, TipStiffnessResult } from '../core/cosserat/stiffness';
 import { findMaterial } from '../core/materials';
-import { PRESET_PROFILES } from '../core/geometry/curve';
+import { PRESET_PROFILES, compileDesiredCurve, waypointsFromCurve } from '../core/geometry/curve';
+import { tubeLengths } from '../core/design/segment';
+import { transmissionDesign } from '../core/fab/transmission';
+import { StiffnessPanel } from './StiffnessPanel';
 import {
-  Button, Chip, Collapsible, Field, Icon, LogSlider, NumberField, Segmented, SelectField, Toggle, fmt,
+  Button,
+  Collapsible,
+  IconButton,
+  NumberField,
+  SelectField,
+  Toggle,
+  fmt,
 } from './ui';
-import type { CosseratResult, SolverMode } from '../core/cosserat/solver';
+
+type Tab = 'shape' | 'tubes' | 'tx' | 'limits';
 
 interface Props {
   project: Project;
-  cfg: SegmentConfig;
+  result: import('../core/types').RobotResult;
+  segment: SegmentConfig;
   res: SegmentResult | undefined;
-  onChange: (patch: Partial<SegmentConfig>, recordHistory?: boolean) => void;
-  onMaterialChange: (id: string, patch: Partial<Material>) => void;
-  onDuplicate: () => void;
-  onDelete: () => void;
-  onMove: (dir: -1 | 1) => void;
-  canMoveUp: boolean;
-  canMoveDown: boolean;
-  solverMode: SolverMode;
-  onSolverMode: (mode: SolverMode) => void;
-  gravityEnabled: boolean;
-  onGravityEnabled: (enabled: boolean) => void;
-  planar: boolean;
-  onPlanar: (planar: boolean) => void;
-  cosserat: CosseratResult | null;
-  cosseratPending: boolean;
-  cosseratError: string | null;
-  showBendingModel?: boolean;
+  index: number;
+  view: string;
+  fraction: number;
+  onUpdateSegment: (fn: (s: SegmentConfig) => SegmentConfig, recordHistory?: boolean) => void;
+  onUpdateProject: (fn: (p: Project) => Project, recordHistory?: boolean) => void;
+  onOpenMaterials: () => void;
+  onOpenDiagnostics: () => void;
+  onCollapse: () => void;
+  // Stiffness view context
+  tipForce: TipForce;
+  onTipForceChange: (patch: Partial<TipForce>) => void;
+  stiffness: TipStiffnessResult | null;
+  stiffnessError: string | null;
+  stiffnessPending: boolean;
+  tipGravity: boolean;
+  onTipGravityChange: (v: boolean) => void;
+  tipPlan2d: boolean;
+  onTipPlan2dChange: (v: boolean) => void;
 }
 
+const PRESET_OPTIONS: { value: ShapePreset; label: string }[] = (
+  Object.keys(PRESET_PROFILES) as ShapePreset[]
+).map((key) => ({
+  value: key,
+  label: PRESET_PROFILES[key].label,
+}));
+
 export function Inspector({
-  project, cfg, res, onChange, onMaterialChange, onDuplicate, onDelete, onMove, canMoveUp, canMoveDown,
-  solverMode, onSolverMode, gravityEnabled, onGravityEnabled, planar, onPlanar,
-  cosserat, cosseratPending, cosseratError, showBendingModel = true,
+  project,
+  result,
+  segment: seg,
+  res,
+  index,
+  view,
+  fraction,
+  onUpdateSegment,
+  onUpdateProject,
+  onOpenMaterials,
+  onOpenDiagnostics,
+  onCollapse,
+  tipForce,
+  onTipForceChange,
+  stiffness,
+  stiffnessError,
+  stiffnessPending,
+  tipGravity,
+  onTipGravityChange,
+  tipPlan2d,
+  onTipPlan2dChange,
 }: Props) {
-  const matO = findMaterial(project.materials, cfg.outerTube.materialId);
-  const matI = findMaterial(project.materials, cfg.innerTube.materialId);
-  const [editMaterial, setEditMaterial] = useState<string>(cfg.outerTube.materialId);
-  const material = project.materials.find((m) => m.id === editMaterial) ?? matO;
+  const [tab, setTab] = useState<Tab>('shape');
+  const [nameDraft, setNameDraft] = useState(seg.name);
+  const [notesDraft, setNotesDraft] = useState(seg.notes ?? '');
 
-  const curve = useMemo(() => compileDesiredCurve(cfg.shape, cfg.activeLength), [cfg.shape, cfg.activeLength]);
-  const bendRadius = cfg.shape.kappaMax > 1e-9 ? 1 / cfg.shape.kappaMax : 0;
-  const maxNotchKappa = res ? res.notches.reduce((a, n) => Math.max(a, Math.abs(n.kappaTarget)), 0) : 0;
-  const clearance = (cfg.outerTube.od - 2 * cfg.outerTube.wall - cfg.innerTube.od) / 2;
-  const allowO = (cfg.strainLimitOverride ?? matO.strainLimit) / cfg.safetyFactor;
-  const allowI = (cfg.strainLimitOverride ?? matI.strainLimit) / cfg.safetyFactor;
-  const condition = res ? (res.errors.length ? 'err' : res.warnings.length ? 'warn' : 'ok') : 'gray';
-  const solverStatus = solverMode !== 'cosserat'
-    ? null
-    : cosseratPending
-      ? { tone: 'pending', text: 'Solving rod model…' }
-      : cosseratError
-        ? { tone: 'error', text: cosseratError }
-        : !cosserat
-          ? { tone: 'pending', text: 'Waiting for design…' }
-          : cosserat.converged
-            ? { tone: 'ok', text: `Converged · ${cosserat.iterations} it · ${(cosserat.solveTimeMs / 1000).toFixed(2)} s` }
-            : { tone: 'warn', text: `Best effort · ${cosserat.iterations} it · ${(cosserat.solveTimeMs / 1000).toFixed(1)} s` };
+  useEffect(() => {
+    setNameDraft(seg.name);
+    setNotesDraft(seg.notes ?? '');
+  }, [seg.id, seg.name, seg.notes]);
 
-  const presetOptions = (Object.keys(PRESET_PROFILES) as (keyof typeof PRESET_PROFILES)[]).map((p) => ({
-    value: p,
-    label: PRESET_PROFILES[p].label,
-  }));
+  useEffect(() => {
+    if (view === 'section') setTab('tubes');
+    else if (view === 'pattern' || view === 'tube') setTab((prev) => (prev === 'shape' ? 'tx' : prev));
+  }, [view]);
 
-  const setPreset = (preset: string) => {
-    if (preset === '__custom') {
-      const pts = waypointsFromCurve(curve, 6);
-      onChange({ shape: { ...cfg.shape, kind: 'waypoints', waypoints: pts } });
-    } else {
-      onChange({ shape: { ...cfg.shape, kind: 'preset', preset: preset as SegmentConfig['shape']['preset'] } });
-    }
+  const set = (patch: Partial<SegmentConfig>) => onUpdateSegment((s) => ({ ...s, ...patch }));
+  const setOuter = (patch: Partial<SegmentConfig['outerTube']>) =>
+    onUpdateSegment((s) => ({ ...s, outerTube: { ...s.outerTube, ...patch } }));
+  const setInner = (patch: Partial<SegmentConfig['innerTube']>) =>
+    onUpdateSegment((s) => ({ ...s, innerTube: { ...s.innerTube, ...patch } }));
+  const setShape = (patch: Partial<SegmentConfig['shape']>) =>
+    onUpdateSegment((s) => ({ ...s, shape: { ...s.shape, ...patch } }));
+  const setTx = (patch: Partial<SegmentConfig['transmission']>) =>
+    onUpdateSegment((s) => ({ ...s, transmission: { ...s.transmission, ...patch } }));
+  const setTipPin = (patch: Partial<SegmentConfig['tipFeature']>) =>
+    onUpdateSegment((s) => ({ ...s, tipFeature: { ...s.tipFeature, ...patch } }));
+
+  if (view === 'stiffness') {
+    return (
+      <aside className="sidebar right" aria-label="Tip Stiffness Inspector">
+        <div className="panel-head">
+          <span className="panel-title">Tip Stiffness</span>
+          <IconButton icon="chevronRight" label="Collapse inspector" size="sm" onClick={onCollapse} />
+        </div>
+        <div className="sidebar-scroll">
+          <div className="inspector">
+            <StiffnessPanel
+              project={project}
+              result={result}
+              force={tipForce}
+              onForce={onTipForceChange}
+              stiffness={stiffness}
+              pending={stiffnessPending}
+              error={stiffnessError}
+              gravityEnabled={tipGravity}
+              onGravityEnabled={onTipGravityChange}
+              plan2d={tipPlan2d}
+              onPlan2d={onTipPlan2dChange}
+              fraction={fraction}
+            />
+          </div>
+        </div>
+      </aside>
+    );
+  }
+
+  const matOuter = findMaterial(project.materials, seg.outerTube.materialId);
+  const matInner = findMaterial(project.materials, seg.innerTube.materialId);
+  const outerId = Math.max(0.05, seg.outerTube.od - 2 * seg.outerTube.wall);
+  const innerId = Math.max(0.05, seg.innerTube.od - 2 * seg.innerTube.wall);
+  const radialClearance = (outerId - seg.innerTube.od) / 2;
+  const diamClearance = outerId - seg.innerTube.od;
+  const lengthInfo = res ? tubeLengths(seg, res) : null;
+  const txOuter = transmissionDesign(seg, 'outer');
+
+  const midNotch = res?.notches[Math.floor((res?.notches.length ?? 0) / 2)];
+  const peakStrainUtil = res && res.notches.length
+    ? Math.max(...res.notches.map((n) => n.strainUtilisation))
+    : 0;
+  const peakBucklingRatio = res && res.notches.length
+    ? Math.max(...res.notches.map((n) => n.bucklingRatio))
+    : 0;
+  const eiRatio = midNotch && midNotch.EIOuter > 0 ? midNotch.EIInner / midNotch.EIOuter : null;
+
+  const commitName = () => {
+    const trimmed = nameDraft.trim() || `Segment ${index + 1}`;
+    setNameDraft(trimmed);
+    if (trimmed !== seg.name) set({ name: trimmed });
   };
 
-  const transmission = cfg.transmission;
-  const clearanceOk = clearance >= cfg.minClearance - 5e-4;
-  const matOptions = project.materials.map((m) => ({ value: m.id, label: m.name }));
+  const commitNotes = () => {
+    if (notesDraft !== (seg.notes ?? '')) set({ notes: notesDraft });
+  };
+
+  const switchToWaypoints = () => {
+    const pts = seg.shape.waypoints.length >= 2
+      ? seg.shape.waypoints
+      : waypointsFromCurve(
+          compileDesiredCurve(
+            { kind: 'preset', preset: seg.shape.preset, kappaMax: seg.shape.kappaMax, waypoints: [] },
+            seg.activeLength,
+          ),
+          6,
+        );
+    setShape({ kind: 'waypoints', waypoints: pts });
+  };
+
+  const resetWaypoints = () => {
+    const pts = waypointsFromCurve(
+      compileDesiredCurve(
+        { kind: 'preset', preset: seg.shape.preset, kappaMax: seg.shape.kappaMax, waypoints: [] },
+        seg.activeLength,
+      ),
+      6,
+    );
+    setShape({ waypoints: pts });
+  };
+
+  const legacyCoupler = seg.transmission.coupler;
+  const hasLegacyCoupler = Boolean(legacyCoupler?.enabled && legacyCoupler.length > 0);
+  const mergeLegacyCoupler = () => {
+    if (!legacyCoupler) return;
+    const len = Math.max(0, legacyCoupler.length);
+    onUpdateSegment((s) => ({
+      ...s,
+      outerExtension:
+        legacyCoupler.tubes === 'outer' || legacyCoupler.tubes === 'both'
+          ? (s.outerExtension ?? 0) + len
+          : s.outerExtension,
+      innerExtension:
+        legacyCoupler.tubes === 'inner' || legacyCoupler.tubes === 'both'
+          ? (s.innerExtension ?? 0) + len
+          : s.innerExtension,
+      transmission: {
+        ...s.transmission,
+        coupler: { ...s.transmission.coupler, enabled: false, length: 0 },
+      },
+    }));
+  };
+
+  const anyFlexTx =
+    seg.transmission.pattern !== 'solid' ||
+    (seg.transmission.innerPattern !== 'same' && seg.transmission.innerPattern !== 'solid');
 
   return (
-    <div className="sidebar right">
+    <aside className="sidebar right" aria-label="Segment Inspector">
+      <div className="panel-head">
+        <span className="panel-title">Inspector · Seg {index + 1}</span>
+        <div className="panel-head-actions">
+          <IconButton icon="sliders" label="Material library" size="sm" onClick={onOpenMaterials} />
+          <IconButton icon="chevronRight" label="Collapse inspector" size="sm" onClick={onCollapse} />
+        </div>
+      </div>
+
       <div className="insp-title">
-        <div className="flex gap8" style={{ alignItems: 'flex-start' }}>
-          <div className="grow">
-            <input
-              className="input"
-              style={{ height: 32, fontWeight: 650, fontSize: 14, padding: '0 8px' }}
-              value={cfg.name}
-              onChange={(e) => onChange({ name: e.target.value }, false)}
-              aria-label="Segment name"
-            />
-            <div className="sub" style={{ marginTop: 5 }}>
-              {cfg.notches} notches · L {cfg.activeLength.toFixed(1)} mm · ⌀{cfg.outerTube.od.toFixed(2)} / ⌀{cfg.innerTube.od.toFixed(2)} mm
-            </div>
-          </div>
-          <div className="flex gap4">
-            <button type="button" className="btn ghost icon sm" title="Move earlier" disabled={!canMoveUp} onClick={() => onMove(-1)}><Icon name="arrowUp" className="sm" /></button>
-            <button type="button" className="btn ghost icon sm" title="Move later" disabled={!canMoveDown} onClick={() => onMove(1)}><Icon name="arrowDown" className="sm" /></button>
-          </div>
+        <div className="flex gap6">
+          <input
+            className="input"
+            value={nameDraft}
+            onChange={(e) => setNameDraft(e.target.value)}
+            onBlur={commitName}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') (e.target as HTMLInputElement).blur();
+              if (e.key === 'Escape') {
+                setNameDraft(seg.name);
+                (e.target as HTMLInputElement).blur();
+              }
+            }}
+            aria-label="Segment name"
+            style={{ fontWeight: 650, height: 28 }}
+          />
+          {!seg.enabled && <span className="chip gray">off</span>}
         </div>
-        <div className="pill-row">
-          <Chip tone={condition as 'ok' | 'warn' | 'err' | 'gray'} icon={condition === 'ok' ? 'check' : condition === 'err' ? 'error' : 'alert'}>
-            {!res ? 'Not designed' : res.errors.length ? `${res.errors.length} error${res.errors.length > 1 ? 's' : ''}` : res.warnings.length ? `${res.warnings.length} warning${res.warnings.length > 1 ? 's' : ''}` : 'Design ready'}
-          </Chip>
-          {res && res.designState?.converged && <Chip tone="gray" icon="target">q {res.qDesign.toFixed(2)} mm</Chip>}
-          {res && <Chip tone="gray" icon="scale">{fmt.pct(res.rmsError, 1)} fit</Chip>}
+        <div className="sub mono">
+          {index === 0 ? 'Proximal base' : `Distal #${index + 1} (roll ${seg.rollDeg.toFixed(0)}°)`}
+          {res ? ` · q ${res.qDesign.toFixed(2)} mm · τ ${res.tauDesign.toFixed(1)} N` : ''}
         </div>
+      </div>
+
+      <div className="insp-tabs" role="tablist" aria-label="Segment property groups">
+        {([
+          { id: 'shape' as const, label: 'Shape' },
+          { id: 'tubes' as const, label: 'Tubes' },
+          { id: 'tx' as const, label: 'Trans.' },
+          { id: 'limits' as const, label: 'Limits' },
+        ]).map((t) => (
+          <button
+            key={t.id}
+            type="button"
+            role="tab"
+            aria-selected={tab === t.id}
+            className={`insp-tab ${tab === t.id ? 'on' : ''}`}
+            onClick={() => setTab(t.id)}
+          >
+            {t.label}
+          </button>
+        ))}
       </div>
 
       <div className="sidebar-scroll">
-
-        {showBendingModel && (
-        <Collapsible
-          title="Bending model"
-          badge={<Chip tone={solverMode === 'cosserat' ? (cosserat?.converged ? 'ok' : cosserat ? 'warn' : 'info') : 'gray'}>{solverMode === 'cosserat' ? 'Cosserat' : 'Analytic'}</Chip>}
-        >
-          <Segmented
-            value={solverMode}
-            onChange={onSolverMode}
-            options={[
-              { value: 'analytic', label: 'Analytic' },
-              { value: 'cosserat', label: 'Cosserat' },
-            ]}
-          />
-          <div className="solver-controls">
-            <Toggle
-              label="Planar (2D)"
-              checked={planar}
-              onChange={onPlanar}
-              disabled={solverMode !== 'cosserat'}
-              hint="Planar reduction — recommended for the planar notch schedules"
-            />
-            <Toggle
-              label="Gravity"
-              checked={gravityEnabled}
-              onChange={onGravityEnabled}
-              disabled={solverMode !== 'cosserat' || planar}
-              hint="Include self-weight in the Cosserat rod solve (full 3D only)"
-            />
-          </div>
-          {solverStatus && (
-            <div
-              className={`solver-status ${solverStatus.tone}`}
-              title={cosseratError ?? (cosserat ? `Residual ${cosserat.residual.toExponential(1)}${cosserat.message ? ` · ${cosserat.message}` : ''}` : undefined)}
+        <div className="inspector">
+          {view === 'section' && (
+            <Collapsible
+              title="Cross-Section Properties"
+              badge={
+                midNotch ? (
+                  <span className="chip info mono">Notch #{midNotch.index + 1}</span>
+                ) : undefined
+              }
             >
-              <span className="solver-dot" />
-              <span>{solverStatus.text}</span>
-            </div>
-          )}
-          <div className="solver-note">
-            Runs the Cosserat rod solver (WebAssembly) over the designed notch depths and push/pull. Uses the outer-tube
-            material for both tubes and averaged notch spacing; full 3D may take several seconds.
-          </div>
-        </Collapsible>
-        )}
-        <Collapsible title="Target shape" badge={<Chip tone="info" icon="spline">κ</Chip>}>
-          <SelectField
-            label="Shape preset"
-            value={cfg.shape.kind === 'waypoints' ? '__custom' : cfg.shape.preset}
-            onChange={setPreset}
-            options={[...presetOptions, { value: '__custom', label: 'Custom (drag handles)' }]}
-            hint={cfg.shape.kind === 'waypoints' ? 'custom' : undefined}
-          />
-          <p className="help-text" style={{ marginTop: -4, marginBottom: 10 }}>
-            {cfg.shape.kind === 'waypoints'
-              ? 'Custom control polygon. Drag the round handles in the 2D view; the curve is normalised to the active length.'
-              : PRESET_PROFILES[cfg.shape.preset].description}
-          </p>
-          {cfg.shape.kind === 'preset' && cfg.shape.preset !== 'straight' && (
-            <>
-              <NumberField
-                label="Peak bend radius"
-                value={bendRadius}
-                onChange={(v) => onChange({ shape: { ...cfg.shape, kappaMax: 1 / Math.max(0.5, v) } })}
-                unit="mm"
-                min={2}
-                max={5000}
-                precision={1}
-                step={1}
-                hint={`κ ≤ ${(cfg.shape.kappaMax * 1000).toFixed(1)} 1/m`}
-                tooltip="Minimum centreline radius of the desired shape. Only (1−β) of the length is notched, so the notch curvatures are higher than this by roughly 1/(1−β)."
-              />
-              <LogSlider
-                label="Bend intensity"
-                value={bendRadius}
-                min={4}
-                max={2000}
-                onChange={(v) => onChange({ shape: { ...cfg.shape, kappaMax: 1 / v } })}
-                format={(v) => `${v.toFixed(0)} mm radius`}
-                hint="← tighter · gentler →"
-              />
-            </>
-          )}
-          <div className="row2">
-            <NumberField label="Active length" value={cfg.activeLength} onChange={(v) => onChange({ activeLength: v })} unit="mm" min={5} max={2000} precision={1} step={1} />
-            <NumberField label="Notches" value={cfg.notches} onChange={(v) => onChange({ notches: Math.max(1, Math.round(v)) })} min={1} max={80} precision={0} step={1} />
-          </div>
-          <NumberField
-            label="β — straight fraction"
-            value={cfg.beta}
-            onChange={(v) => onChange({ beta: v })}
-            min={0.05}
-            max={0.95}
-            precision={3}
-            step={0.01}
-            hint="0.5 recommended"
-            tooltip="Fraction of the centreline that is straight rigid tube. The remaining 1−β is notched and bends."
-          />
-          <SelectField
-            label="Curve fitting"
-            value={cfg.fitMode}
-            onChange={(v) => onChange({ fitMode: v as SegmentConfig['fitMode'] })}
-            options={[
-              { value: 'sequential', label: 'Sequential fit (paper method)' },
-              { value: 'direct', label: 'Turn matching (simpler)' },
-            ]}
-            tooltip="Sequential fit solves each notch so its endpoint lands on the desired curve's normal. Turn matching divides the desired tangent change by the notch length."
-          />
-          <div className="metric-grid" style={{ marginTop: 8 }}>
-            <div className="metric"><div className="v">{(curve.tipAngle * 180 / Math.PI).toFixed(1)}°</div><div className="l">target tip angle</div></div>
-            <div className="metric"><div className="v">{maxNotchKappa ? fmt.kappa(maxNotchKappa) : '—'}</div><div className="l">max notch κ</div></div>
-            <div className="metric"><div className="v">{res?.kappaCapacity ? `${(1 / res.kappaCapacity).toFixed(1)} mm` : '—'}</div><div className="l">capacity R</div></div>
-            <div className="metric"><div className="v">{fmt.pct(res?.rmsError ?? 0, 1)}</div><div className="l">shape fit</div></div>
-          </div>
-          {res && res.kappaCapacity && maxNotchKappa > res.kappaCapacity * 1.01 && (
-            <div className="callout warn" style={{ marginTop: 8 }}>
-              Target exceeds the achievable curvature for this tube pair and strain limit. The design will be depth-capped.
-            </div>
-          )}
-        </Collapsible>
-
-        <Collapsible title="Mounting & assembly" defaultOpen={false} badge={<Chip tone="gray">{cfg.rollDeg}° roll</Chip>}>
-          <div className="row2">
-            <NumberField
-              label="Mounting roll"
-              value={cfg.rollDeg}
-              onChange={(v) => onChange({ rollDeg: v })}
-              unit="°"
-              min={-360}
-              max={360}
-              precision={0}
-              step={15}
-              tooltip="Rotation of this segment's bending plane about its base tangent. Use 90° to build a non-planar multi-section robot."
-            />
-            <div style={{ paddingTop: 18 }}>
-              <Toggle label="Enabled" checked={cfg.enabled} onChange={(v) => onChange({ enabled: v })} />
-            </div>
-          </div>
-          <Toggle
-            label="First-notch lockout when pushed"
-            checked={cfg.firstNotchLockout}
-            onChange={(v) => onChange({ firstNotchLockout: v })}
-            hint="The inner tube's solid section holds the first notch straight for negative actuation."
-          />
-          <p className="help-text">
-            Each enabled pair contributes 3 actuated DOF: insertion, bending and roll. The assembly places each segment at the previous tip,
-            rotated by its mounting roll.
-          </p>
-        </Collapsible>
-
-        <Collapsible title="Tubes & materials" badge={
-          <Chip tone={clearanceOk ? 'ok' : 'warn'}>{clearance.toFixed(3)} mm</Chip>
-        }>
-          <div className="tiny faint" style={{ marginBottom: 6, fontWeight: 600, letterSpacing: '.04em', textTransform: 'uppercase' }}>Outer tube</div>
-          <div className="row2">
-            <NumberField label="OD" value={cfg.outerTube.od} onChange={(v) => onChange({ outerTube: { ...cfg.outerTube, od: v } })} unit="mm" min={0.5} max={200} precision={2} step={0.01} />
-            <NumberField label="Wall" value={cfg.outerTube.wall} onChange={(v) => onChange({ outerTube: { ...cfg.outerTube, wall: v } })} unit="mm" min={0.02} max={50} precision={3} step={0.01} />
-          </div>
-          <SelectField label="Outer material" value={cfg.outerTube.materialId} onChange={(v) => onChange({ outerTube: { ...cfg.outerTube, materialId: v } })} options={matOptions} />
-          <div className="tiny faint" style={{ marginTop: -6, marginBottom: 10 }}>
-            ID {((cfg.outerTube.od - 2 * cfg.outerTube.wall)).toFixed(3)} mm · E {matO.E.toLocaleString()} MPa · εmax {fmt.pct(matO.strainLimit)}
-          </div>
-          <div className="tiny faint" style={{ marginBottom: 6, fontWeight: 600, letterSpacing: '.04em', textTransform: 'uppercase' }}>Inner tube</div>
-          <div className="row2">
-            <NumberField label="OD" value={cfg.innerTube.od} onChange={(v) => onChange({ innerTube: { ...cfg.innerTube, od: v } })} unit="mm" min={0.4} max={199} precision={2} step={0.01} />
-            <NumberField label="Wall" value={cfg.innerTube.wall} onChange={(v) => onChange({ innerTube: { ...cfg.innerTube, wall: v } })} unit="mm" min={0.02} max={50} precision={3} step={0.01} />
-          </div>
-          <SelectField label="Inner material" value={cfg.innerTube.materialId} onChange={(v) => onChange({ innerTube: { ...cfg.innerTube, materialId: v } })} options={matOptions} />
-          <div className="tiny faint" style={{ marginTop: -6, marginBottom: 10 }}>
-            ID {((cfg.innerTube.od - 2 * cfg.innerTube.wall)).toFixed(3)} mm · E {matI.E.toLocaleString()} MPa · εmax {fmt.pct(matI.strainLimit)}
-          </div>
-          <div className="row2">
-            <NumberField
-              label="Outer solid extension"
-              value={cfg.outerExtension ?? 0}
-              onChange={(v) => onChange({ outerExtension: Math.max(0, v) })}
-              unit="mm"
-              min={0}
-              max={600}
-              precision={0}
-              step={5}
-              hint="beyond the base"
-              tooltip="A solid proximal extension of the outer tube. Enable the solid end section in Transmission to add more solid length; it is included in the complete outer STL, STEP and laser pattern."
-            />
-            <NumberField
-              label="Inner handle extension"
-              value={cfg.innerExtension}
-              onChange={(v) => onChange({ innerExtension: Math.max(0, v) })}
-              unit="mm"
-              min={0}
-              max={600}
-              precision={0}
-              step={5}
-              hint="solid, beyond the base"
-              tooltip="Extra proximal length of the inner tube beyond the outer tube, so it can be gripped and pulled by hand. It does not change the active kinematics; it is included in the complete inner STL and the laser pattern. Align the distal tips during assembly."
-            />
-          </div>
-          <div className="callout" style={{ marginBottom: 8 }}>
-            <div className="tiny faint">
-              Solid extensions are part of the tube itself: active section → transmission → solid proximal section. Enable the solid end section under Transmission to add more solid length without a separate coupler part.
-            </div>
-          </div>
-          <div className="callout" style={{ marginBottom: 8 }}>
-            <div className="flex" style={{ justifyContent: 'space-between' }}>
-              <span>Radial clearance <b>{clearance.toFixed(3)} mm</b></span>
-              <span className={`chip ${clearanceOk ? 'ok' : 'warn'}`} style={{ height: 18, fontSize: 9.5 }}>{clearanceOk ? 'fits' : 'too tight'}</span>
-            </div>
-            <div className="tiny" style={{ marginTop: 5 }}>Tip bond + sliding fit. Printed parts need more clearance than metal hypotube.</div>
-            <Button size="xs" variant="ghost" onClick={() => onChange({ innerTube: { ...cfg.innerTube, od: Math.max(0.5, cfg.outerTube.od - 2 * cfg.outerTube.wall - 2 * cfg.minClearance) } })}>
-              Fit inner OD to clearance
-            </Button>
-          </div>
-          <Field label="Cut profile" tooltip="Chord cuts have a flat floor (mill or print). Radial cuts are cut from the side with a laser and have radially aligned faces.">
-            <div className="btn-group" style={{ width: '100%' }}>
-              <button type="button" className={`btn sm ${cfg.cutType === 'chord' ? 'on' : ''}`} style={{ flex: 1 }} onClick={() => onChange({ cutType: 'chord' })}>
-                <Icon name="wrench" className="sm" /> Chord (print/mill)
-              </button>
-              <button type="button" className={`btn sm ${cfg.cutType === 'radial' ? 'on' : ''}`} style={{ flex: 1 }} onClick={() => onChange({ cutType: 'radial' })}>
-                <Icon name="zap" className="sm" /> Radial (laser)
-              </button>
-            </div>
-          </Field>
-          <NumberField label="Minimum radial clearance" value={cfg.minClearance} onChange={(v) => onChange({ minClearance: v })} unit="mm" min={0} max={5} precision={3} step={0.01} />
-        </Collapsible>
-
-        <Collapsible
-          title="Tip cross-pin"
-          defaultOpen={false}
-          badge={<Chip tone={cfg.tipFeature.enabled ? 'ok' : 'gray'}>{cfg.tipFeature.enabled ? `Ø${cfg.tipFeature.holeDiameter.toFixed(1)} cross-pin` : 'off'}</Chip>}
-        >
-          <p className="help-text">
-            Extends both tube tips by a short straight collar and cuts a diametric cross-hole through both walls. The two openings
-            are 180° apart. Align the assembled tubes and insert a 1.75 mm filament pin through the holes; trim or melt the ends to
-            lock the tips together. The extension and holes are included in the printed STLs and the laser patterns.
-          </p>
-          <Toggle
-            label="Enable tip cross-pin"
-            checked={cfg.tipFeature.enabled}
-            onChange={(v) => onChange({ tipFeature: { ...cfg.tipFeature, enabled: v } })}
-          />
-          {cfg.tipFeature.enabled && (
-            <>
-              <div className="row2">
-                <NumberField
-                  label="Tip extension"
-                  value={cfg.tipFeature.extension}
-                  onChange={(v) => onChange({ tipFeature: { ...cfg.tipFeature, extension: v } })}
-                  unit="mm"
-                  min={3}
-                  max={30}
-                  precision={1}
-                  step={0.5}
-                  hint="both tips"
-                />
-                <NumberField
-                  label="Hole Ø"
-                  value={cfg.tipFeature.holeDiameter}
-                  onChange={(v) => onChange({ tipFeature: { ...cfg.tipFeature, holeDiameter: v } })}
-                  unit="mm"
-                  min={1}
-                  max={8}
-                  precision={2}
-                  step={0.05}
-                  hint="use ≈2.0 for 1.75 mm"
-                />
-              </div>
-              <div className="row2">
-                <NumberField
-                  label="Hole distance from tip"
-                  value={cfg.tipFeature.holeDistance}
-                  onChange={(v) => onChange({ tipFeature: { ...cfg.tipFeature, holeDistance: v } })}
-                  unit="mm"
-                  min={cfg.tipFeature.holeDiameter / 2 + 0.6}
-                  max={Math.max(cfg.tipFeature.holeDiameter / 2 + 0.6, cfg.tipFeature.extension - cfg.tipFeature.holeDiameter / 2 - 0.6)}
-                  precision={1}
-                  step={0.5}
-                  hint="centre to end"
-                />
-                <NumberField
-                  label="Hole angle"
-                  value={cfg.tipFeature.angleDeg}
-                  onChange={(v) => onChange({ tipFeature: { ...cfg.tipFeature, angleDeg: v } })}
-                  unit="°"
-                  min={0}
-                  max={360}
-                  precision={0}
-                  step={5}
-                  hint="around the tube"
-                />
-              </div>
-              <div className="callout">
-                <div className="tiny">
-                  Hole Ø {cfg.tipFeature.holeDiameter.toFixed(2)} mm · centre {cfg.tipFeature.holeDistance.toFixed(1)} mm from the
-                  final tip · openings 180° apart. Both tubes get the same extension and aligned holes; a 1.75 mm filament pin
-                  (~outer OD + 20 mm long) locks the pair. Printed holes come out undersized.
+              <div className="metric-grid">
+                <div className="metric">
+                  <div className="v mono">{seg.outerTube.od.toFixed(2)} / {outerId.toFixed(2)}</div>
+                  <div className="l">Outer OD / ID (mm)</div>
                 </div>
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  onClick={() => onChange({ tipFeature: {
-                    ...cfg.tipFeature, enabled: true, extension: 6, holeDiameter: 2.0,
-                    holeDistance: 2.0, angleDeg: 90,
-                  } })}
-                >
-                  Use 1.75 mm filament preset
-                </Button>
-              </div>
-            </>
-          )}
-        </Collapsible>
-
-        <Collapsible title="Limits & strain" defaultOpen={false} badge={<Chip tone="gray">{fmt.pct(allowO, 1)}</Chip>}>
-          <Toggle
-            label="Override material strain limit"
-            checked={cfg.strainLimitOverride !== null}
-            onChange={(v) => onChange({ strainLimitOverride: v ? matO.strainLimit : null })}
-          />
-          {cfg.strainLimitOverride !== null && (
-            <div style={{ marginTop: 8 }}>
-              <NumberField
-                label="Strain limit"
-                value={cfg.strainLimitOverride * 100}
-                onChange={(v) => onChange({ strainLimitOverride: v / 100 })}
-                unit="%"
-                min={0.05}
-                max={50}
-                precision={2}
-                step={0.1}
-              />
-            </div>
-          )}
-          <div className="row2">
-            <NumberField label="Safety factor" value={cfg.safetyFactor} onChange={(v) => onChange({ safetyFactor: Math.max(1, v) })} min={1} max={10} precision={2} step={0.1} />
-            <NumberField label="Min backbone" value={cfg.minBackbone} onChange={(v) => onChange({ minBackbone: v })} unit="mm" min={0.01} max={20} precision={2} step={0.01} tooltip="Minimum remaining material width at the deepest notch. Keep above the printer nozzle / laser kerf limit." />
-          </div>
-          <NumberField
-            label="Depth cap"
-            value={cfg.maxDepthFrac * 100}
-            onChange={(v) => onChange({ maxDepthFrac: v / 100 })}
-            unit="%"
-            min={10}
-            max={99}
-            precision={0}
-            step={1}
-            hint={cfg.cutType === 'chord' ? 'of OD' : 'of πR'}
-            tooltip={cfg.cutType === 'chord' ? 'Maximum chord depth as a percentage of the outer diameter.' : 'Maximum radial cut parameter as a percentage of the half-circumference (πR).'}
-          />
-          <div className="callout info">
-            Allowable strain: outer <b>{fmt.pct(allowO)}</b> · inner <b>{fmt.pct(allowI)}</b>.<br />
-            {res && <span className="tiny">Peak utilisation {res.notches.length ? fmt.pct(Math.max(...res.notches.map((n) => n.strainUtilisation)), 0) : '—'} of allowable.</span>}
-          </div>
-          <p className="help-text">The design uses the full strain budget to maximise stiffness: every notch reaches the allowable strain at the target shape. Increase the safety factor for a more compliant, lower-force robot.</p>
-        </Collapsible>
-
-        <Collapsible title="Transmission" defaultOpen={false} badge={<Chip tone="gray">{cfg.transmission.length.toFixed(0)} mm</Chip>}>
-          <NumberField label="Transmission length" value={transmission.length} onChange={(v) => onChange({ transmission: { ...transmission, length: v } })} unit="mm" min={0} max={5000} precision={0} step={10} />
-          {(() => {
-            const idx = project.segments.findIndex((s) => s.id === cfg.id);
-            if (idx <= 0) {
-              return <p className="help-text" style={{ marginTop: -4 }}>For the proximal pair this is the handle/sheath length behind the base; it does not bend.</p>;
-            }
-            const upstream = project.segments.slice(0, idx).filter((s) => s.enabled).reduce((a, s) => a + s.activeLength, 0);
-            const suggested = Math.max(20, Math.round(upstream + 10));
-            return (
-              <div className="tiny faint" style={{ marginTop: -4, marginBottom: 8 }}>
-                The distal pair's transmission must reach from the base past the {upstream.toFixed(0)} mm of upstream bending section.
-                Extra length sits behind the base as a handle/coil.{' '}
-                <Button size="xs" variant="ghost" onClick={() => onChange({ transmission: { ...transmission, length: suggested } })}>
-                  Fit to {suggested} mm
-                </Button>
-              </div>
-            );
-          })()}
-          <div className="callout info" style={{ marginBottom: 10 }}>
-            <div className="tiny">
-              Both tubes of a pair run from the base to the tip. The <b>outer transmission</b> is the outer sheath/handle; the
-              <b> inner transmission</b> is the sliding shaft inside it. Pattern them when the pair must flex through a curved channel
-              or through a proximal bending segment. A free-standing handheld robot usually wants a <b>solid outer handle</b>; distal
-              pairs that pass through a bent proximal section need a flexible pattern.
-            </div>
-          </div>
-          <Field label="Outer transmission">
-            <div className="btn-group" style={{ width: '100%' }}>
-              {(['solid', 'brickwork', 'discrete'] as const).map((p) => (
-                <button key={p} type="button" className={`btn sm ${transmission.pattern === p ? 'on' : ''}`} style={{ flex: 1 }} onClick={() => onChange({ transmission: { ...transmission, pattern: p } })}>
-                  {p === 'solid' ? 'Solid' : p === 'brickwork' ? 'Brickwork' : 'Discrete'}
-                </button>
-              ))}
-            </div>
-          </Field>
-          <SelectField
-            label="Inner transmission"
-            value={transmission.innerPattern ?? 'same'}
-            onChange={(v) => onChange({ transmission: { ...transmission, innerPattern: v as 'same' | 'solid' | 'brickwork' | 'discrete' } })}
-            options={[
-              { value: 'same', label: 'Same as outer' },
-              { value: 'solid', label: 'Solid' },
-              { value: 'brickwork', label: 'Brickwork' },
-              { value: 'discrete', label: 'Discrete' },
-            ]}
-            hint="Outer and inner can differ"
-          />
-          {(() => {
-            const fieldPattern = transmission.pattern !== 'solid'
-              ? transmission.pattern
-              : (transmission.innerPattern && transmission.innerPattern !== 'same' && transmission.innerPattern !== 'solid'
-                  ? transmission.innerPattern
-                  : 'solid');
-            if (fieldPattern === 'solid') return null;
-            return (
-              <>
-                <div className="row2">
-                  <NumberField label="Kerf" value={transmission.kerf} onChange={(v) => onChange({ transmission: { ...transmission, kerf: v } })} unit="mm" min={0.01} max={2} precision={3} step={0.01} />
-                  <NumberField label="Pitch" value={transmission.pitch} onChange={(v) => onChange({ transmission: { ...transmission, pitch: v } })} unit="mm" min={0.05} max={10} precision={3} step={0.01} />
+                <div className="metric">
+                  <div className="v mono">{seg.innerTube.od.toFixed(2)} / {innerId.toFixed(2)}</div>
+                  <div className="l">Inner OD / ID (mm)</div>
                 </div>
-                {fieldPattern === 'brickwork' ? (
-                  <div className="row2">
-                    <NumberField label="Cuts / rev" value={transmission.cutsPerRev} onChange={(v) => onChange({ transmission: { ...transmission, cutsPerRev: Math.round(v) } })} min={2} max={12} precision={0} step={1} />
-                    <NumberField label="Overlap" value={transmission.overlapDeg} onChange={(v) => onChange({ transmission: { ...transmission, overlapDeg: v } })} unit="°" min={-30} max={60} precision={0} step={1} />
+                <div className="metric">
+                  <div className="v mono" style={{ color: radialClearance <= 0 ? 'var(--error)' : undefined }}>
+                    {radialClearance.toFixed(3)} mm
+                  </div>
+                  <div className="l">Radial clearance</div>
+                </div>
+                <div className="metric">
+                  <div className="v mono">{eiRatio !== null ? `${eiRatio.toFixed(2)}×` : '—'}</div>
+                  <div className="l">Inner / Outer EI</div>
+                </div>
+                {midNotch && (
+                  <>
+                    <div className="metric">
+                      <div className="v mono">{(midNotch.EIOuter * 1e-3).toFixed(2)} mN·m²</div>
+                      <div className="l">Outer EI (γ̄ {midNotch.gammaOuter.toFixed(2)} mm)</div>
+                    </div>
+                    <div className="metric">
+                      <div className="v mono">{(midNotch.EIInner * 1e-3).toFixed(2)} mN·m²</div>
+                      <div className="l">Inner EI (γ̄ {midNotch.gammaInner.toFixed(2)} mm)</div>
+                    </div>
+                  </>
+                )}
+              </div>
+              {lengthInfo && (
+                <div className="help-text mono" style={{ marginTop: 8 }}>
+                  Outer total {lengthInfo.outer.toFixed(1)} mm · Inner total {lengthInfo.inner.toFixed(1)} mm
+                </div>
+              )}
+            </Collapsible>
+          )}
+
+          {tab === 'shape' && (
+            <>
+              <Collapsible title="Target Centerline">
+                <SelectField
+                  label="Shape Mode"
+                  value={seg.shape.kind}
+                  options={[
+                    { value: 'preset', label: 'Parametric curvature preset' },
+                    { value: 'waypoints', label: 'Custom waypoints (drag in 2D)' },
+                  ]}
+                  onChange={(v) => (v === 'waypoints' ? switchToWaypoints() : setShape({ kind: 'preset' }))}
+                />
+
+                {seg.shape.kind === 'waypoints' ? (
+                  <div className="callout info" style={{ marginBottom: 10 }}>
+                    <div>Drag handles in the 2D Shape canvas to edit waypoints directly.</div>
+                    <div style={{ marginTop: 6 }}>
+                      <Button size="xs" icon="rotate" onClick={resetWaypoints}>
+                        Reset from preset
+                      </Button>
+                    </div>
                   </div>
                 ) : (
                   <>
+                    <SelectField
+                      label="Curvature Profile"
+                      value={seg.shape.preset}
+                      options={PRESET_OPTIONS}
+                      tooltip={PRESET_PROFILES[seg.shape.preset]?.description}
+                      onChange={(v) => setShape({ preset: v as ShapePreset })}
+                    />
                     <div className="row2">
-                      <NumberField label="Levels" value={transmission.levels} onChange={(v) => onChange({ transmission: { ...transmission, levels: Math.round(v) } })} min={2} max={20} precision={0} step={1} />
-                      <NumberField label="Cuts / rev" value={transmission.cutsPerRev} onChange={(v) => onChange({ transmission: { ...transmission, cutsPerRev: Math.max(2, Math.round(v)) } })} min={2} max={16} precision={0} step={2} tooltip="Number of circumferential slots around each row. Must be even: two wider α posts remain 180° apart." />
+                      <NumberField
+                        label="Peak Curvature"
+                        value={seg.shape.kappaMax * 1000}
+                        unit="1/m"
+                        min={-250}
+                        max={250}
+                        step={1}
+                        precision={1}
+                        tooltip="Maximum signed target curvature (100 1/m = 10 mm bend radius)."
+                        onChange={(v) => setShape({ kappaMax: v / 1000 })}
+                      />
+                      <NumberField
+                        label="Min Bend Radius"
+                        value={Math.abs(seg.shape.kappaMax) > 1e-6 ? 1 / Math.abs(seg.shape.kappaMax) : 9999}
+                        unit="mm"
+                        min={2}
+                        max={2000}
+                        step={0.5}
+                        precision={1}
+                        tooltip="Minimum radius of curvature matching |κ_max|."
+                        onChange={(v) => {
+                          const sign = seg.shape.kappaMax < 0 ? -1 : 1;
+                          setShape({ kappaMax: (sign * 1) / Math.max(2, v) });
+                        }}
+                      />
                     </div>
-                    <div className="row2">
-                      <NumberField label="Separation α" value={transmission.separationDeg} onChange={(v) => onChange({ transmission: { ...transmission, separationDeg: v } })} unit="°" min={1} max={90} precision={1} step={0.5} tooltip="Angular width of the two solid posts that carry axial load." />
-                      <NumberField label="Bridge / overlap β" value={transmission.overlapDeg} onChange={(v) => onChange({ transmission: { ...transmission, overlapDeg: v } })} unit="°" min={1} max={90} precision={1} step={0.5} />
-                    </div>
-                    <div className="row2">
-                      <NumberField label="Riffle angle" value={transmission.riffleDeg} onChange={(v) => onChange({ transmission: { ...transmission, riffleDeg: v } })} unit="°" min={10} max={180} precision={2} step={0.25} hint="68.75° golden" tooltip="Rotation between successive discrete bending segments. 68.75° (the golden angle) avoids repeated bending axes." />
-                      <NumberField label="Solid gap (0 = auto)" value={transmission.gap} onChange={(v) => onChange({ transmission: { ...transmission, gap: v } })} unit="mm" min={0} max={200} precision={2} step={0.1} />
-                    </div>
-                    <NumberField label="Required max curvature" value={transmission.maxCurvature * 1000} onChange={(v) => onChange({ transmission: { ...transmission, maxCurvature: v / 1000 } })} unit="1/m" min={0.5} max={200} precision={1} step={0.5} tooltip="The tightest bend the transmission must follow (e.g. the endoscope channel). The solid gap is derived from this and the tube clearance." />
                   </>
                 )}
-                <div className="callout">
-                  <div className="tiny">
-                    Auto gap uses κmax ≈ 8c/L². The pattern is exported to SVG/DXF and included in the complete-tube STL; tip-only STLs omit it.
-                    Pattern parameters apply to both tubes where applicable.
-                  </div>
+
+                <div className="row2">
+                  <NumberField
+                    label="Active Length L"
+                    value={seg.activeLength}
+                    unit="mm"
+                    min={8}
+                    max={400}
+                    step={1}
+                    precision={1}
+                    onChange={(v) => set({ activeLength: v })}
+                  />
+                  <NumberField
+                    label="Section Roll"
+                    value={seg.rollDeg}
+                    unit="deg"
+                    min={-180}
+                    max={180}
+                    step={5}
+                    precision={1}
+                    tooltip="Rotation of this section's bending plane relative to its parent."
+                    onChange={(v) => set({ rollDeg: v })}
+                  />
                 </div>
-                <div className="flex gap6" style={{ flexWrap: 'wrap' }}>
-                  <Button size="xs" variant="ghost" onClick={() => onChange({ transmission: { ...transmission, riffleDeg: 68.75, separationDeg: 15, overlapDeg: 15 } })}>
-                    Paper defaults
-                  </Button>
-                  <Button size="xs" variant="ghost" onClick={() => onChange({ transmission: { ...transmission, pattern: 'discrete', innerPattern: 'same', cutsPerRev: 4, kerf: 0.6, pitch: 1.2, levels: 3, separationDeg: 30, overlapDeg: 20 } })}>
-                    Printable features
-                  </Button>
+              </Collapsible>
+
+              <Collapsible title="Notch Discretization">
+                <div className="row2">
+                  <NumberField
+                    label="Notch Count N"
+                    value={seg.notches}
+                    min={1}
+                    max={40}
+                    step={1}
+                    precision={0}
+                    onChange={(v) => set({ notches: Math.max(1, Math.round(v)) })}
+                  />
+                  <NumberField
+                    label="Rigid Ratio β"
+                    value={seg.beta}
+                    min={0.1}
+                    max={0.9}
+                    step={0.05}
+                    precision={2}
+                    tooltip="Fraction of centreline occupied by rigid uncut spacers c (lower β = longer flexible notches)."
+                    onChange={(v) => set({ beta: v })}
+                  />
                 </div>
-              </>
-            );
-          })()}
-          <div style={{ marginTop: 12, paddingTop: 10, borderTop: '1px solid var(--border)' }}>
-            <div className="tiny faint" style={{ fontWeight: 600, letterSpacing: '.04em', textTransform: 'uppercase', marginBottom: 6 }}>
-              Solid proximal end section
-            </div>
-            <Toggle
-              label="Add solid end section"
-              checked={!!transmission.coupler?.enabled}
-              onChange={(v) => onChange({ transmission: { ...transmission, coupler: { ...transmission.coupler, enabled: v } } })}
-              hint="Adds solid tube at the proximal end, after the transmission"
-            />
-            {transmission.coupler?.enabled && (
-              <>
+
                 <SelectField
-                  label="Section tubes"
-                  value={transmission.coupler.tubes}
-                  onChange={(v) => onChange({ transmission: { ...transmission, coupler: { ...transmission.coupler, tubes: v as 'outer' | 'inner' | 'both' } } })}
-                  options={[{ value: 'both', label: 'Outer + inner' }, { value: 'outer', label: 'Outer only' }, { value: 'inner', label: 'Inner only' }]}
+                  label="Curvature Sizing Mode"
+                  value={seg.fitMode}
+                  options={[
+                    { value: 'sequential', label: 'Sequential shape fit (Oliver-Butler)' },
+                    { value: 'direct', label: 'Direct κ(s) sampling' },
+                  ]}
+                  onChange={(v) => set({ fitMode: v as 'direct' | 'sequential' })}
                 />
-                <NumberField
-                  label="Section length"
-                  value={transmission.coupler.length}
-                  onChange={(v) => onChange({ transmission: { ...transmission, coupler: { ...transmission.coupler, length: v } } })}
-                  unit="mm"
-                  min={1}
-                  max={600}
-                  precision={1}
-                  step={1}
-                  hint="added proximal solid"
+
+                <Toggle
+                  label="First-notch push lockout"
+                  checked={seg.firstNotchLockout}
+                  onChange={(v) => set({ firstNotchLockout: v })}
+                  hint="Ignore notch #1 under negative actuation to match cantilevered base"
                 />
-                <div className="callout">
-                  <div className="tiny">
-                    The solid section is added to the proximal end of the selected tube(s), after the transmission. It is part of
-                    the same complete-tube STL/STEP and laser pattern — no separate sleeve. It adds to the solid extensions in Tubes &amp; materials.
+              </Collapsible>
+
+              <Collapsible title="Notes" defaultOpen={false}>
+                <textarea
+                  className="input"
+                  rows={3}
+                  value={notesDraft}
+                  placeholder="Design notes, test bench serial, print settings…"
+                  onChange={(e) => setNotesDraft(e.target.value)}
+                  onBlur={commitNotes}
+                />
+              </Collapsible>
+            </>
+          )}
+
+          {tab === 'tubes' && (
+            <>
+              <Collapsible title="Tube Stock & Clearance">
+                <div className="row2">
+                  <NumberField
+                    label="Outer OD"
+                    value={seg.outerTube.od}
+                    unit="mm"
+                    min={0.4}
+                    max={30}
+                    step={0.1}
+                    precision={2}
+                    onChange={(v) => setOuter({ od: v })}
+                  />
+                  <NumberField
+                    label="Outer Wall"
+                    value={seg.outerTube.wall}
+                    unit="mm"
+                    min={0.05}
+                    max={Math.max(0.1, seg.outerTube.od / 2 - 0.1)}
+                    step={0.05}
+                    precision={2}
+                    onChange={(v) => setOuter({ wall: v })}
+                  />
+                </div>
+                <div className="row2">
+                  <NumberField
+                    label="Inner OD"
+                    value={seg.innerTube.od}
+                    unit="mm"
+                    min={0.2}
+                    max={28}
+                    step={0.1}
+                    precision={2}
+                    onChange={(v) => setInner({ od: v })}
+                  />
+                  <NumberField
+                    label="Inner Wall"
+                    value={seg.innerTube.wall}
+                    unit="mm"
+                    min={0.05}
+                    max={Math.max(0.1, seg.innerTube.od / 2 - 0.05)}
+                    step={0.05}
+                    precision={2}
+                    onChange={(v) => setInner({ wall: v })}
+                  />
+                </div>
+                <div className="help-text mono">
+                  ID O {outerId.toFixed(2)} mm · ID I {innerId.toFixed(2)} mm · Clearance {diamClearance.toFixed(3)} mm diam ({radialClearance.toFixed(3)} mm rad)
+                </div>
+
+                <SelectField
+                  label="Notch Cut Profile"
+                  value={seg.cutType}
+                  options={[
+                    { value: 'chord', label: 'Planar chord saw / laser' },
+                    { value: 'radial', label: 'Radial 3D-printed sector' },
+                  ]}
+                  tooltip="Chord: straight planar cut across the tube wall. Radial: constant-angle pie-sector slot centered at the tube axis."
+                  onChange={(v) => set({ cutType: v as CutType })}
+                />
+              </Collapsible>
+
+              <Collapsible
+                title="Materials"
+                badge={<Button size="xs" variant="ghost" onClick={onOpenMaterials}>Edit Library</Button>}
+              >
+                <SelectField
+                  label="Outer Tube Material"
+                  value={seg.outerTube.materialId}
+                  options={project.materials.map((m: Material) => ({
+                    value: m.id,
+                    label: `${m.name} (${(m.E / 1000).toFixed(1)} GPa, ${(m.strainLimit * 100).toFixed(1)}%)`,
+                  }))}
+                  onChange={(v) => setOuter({ materialId: v })}
+                />
+                <SelectField
+                  label="Inner Tube Material"
+                  value={seg.innerTube.materialId}
+                  options={project.materials.map((m: Material) => ({
+                    value: m.id,
+                    label: `${m.name} (${(m.E / 1000).toFixed(1)} GPa, ${(m.strainLimit * 100).toFixed(1)}%)`,
+                  }))}
+                  onChange={(v) => setInner({ materialId: v })}
+                />
+                <div className="help-text mono">
+                  Outer: {matOuter.name} · Inner: {matInner.name}
+                </div>
+              </Collapsible>
+
+              <Collapsible title="Proximal Extensions">
+                <div className="row2">
+                  <NumberField
+                    label="Outer Solid Ext."
+                    value={seg.outerExtension ?? 0}
+                    unit="mm"
+                    min={0}
+                    max={250}
+                    step={1}
+                    precision={1}
+                    tooltip="Solid proximal sheath/mount extension behind the outer transmission."
+                    onChange={(v) => set({ outerExtension: Math.max(0, v) })}
+                  />
+                  <NumberField
+                    label="Inner Handle Ext."
+                    value={seg.innerExtension ?? 0}
+                    unit="mm"
+                    min={0}
+                    max={250}
+                    step={1}
+                    precision={1}
+                    tooltip="Solid proximal actuation handle extending past the outer sheath."
+                    onChange={(v) => set({ innerExtension: Math.max(0, v) })}
+                  />
+                </div>
+                {hasLegacyCoupler && legacyCoupler && (
+                  <div className="callout warn" style={{ marginTop: 6 }}>
+                    <div>Legacy coupler enabled (+{legacyCoupler.length.toFixed(1)} mm on {legacyCoupler.tubes}).</div>
+                    <div style={{ marginTop: 6 }}>
+                      <Button size="xs" onClick={mergeLegacyCoupler}>Merge into Extensions</Button>
+                    </div>
+                  </div>
+                )}
+              </Collapsible>
+
+              <Collapsible
+                title="Tip Cross-Pin"
+                badge={seg.tipFeature?.enabled ? <span className="chip ok">on</span> : undefined}
+              >
+                <Toggle
+                  label="Include straight tip pin collar"
+                  checked={Boolean(seg.tipFeature?.enabled)}
+                  onChange={(v) => setTipPin({ enabled: v })}
+                  hint="Adds a smooth cross-hole collar past the final notch for mechanical tip locking"
+                />
+                {seg.tipFeature?.enabled && (
+                  <div style={{ marginTop: 10 }}>
+                    <div className="row2">
+                      <NumberField
+                        label="Collar Extension"
+                        value={seg.tipFeature.extension}
+                        unit="mm"
+                        min={1}
+                        max={40}
+                        step={0.5}
+                        precision={1}
+                        onChange={(v) => setTipPin({ extension: v })}
+                      />
+                      <NumberField
+                        label="Hole Ø"
+                        value={seg.tipFeature.holeDiameter}
+                        unit="mm"
+                        min={0.3}
+                        max={Math.max(0.5, innerId - 0.1)}
+                        step={0.05}
+                        precision={2}
+                        onChange={(v) => setTipPin({ holeDiameter: v })}
+                      />
+                    </div>
+                    <div className="row2">
+                      <NumberField
+                        label="Tip Setback"
+                        value={seg.tipFeature.holeDistance}
+                        unit="mm"
+                        min={0.5}
+                        max={30}
+                        step={0.5}
+                        precision={1}
+                        tooltip="Center distance of the cross-pin bore inward from the distal tip."
+                        onChange={(v) => setTipPin({ holeDistance: v })}
+                      />
+                      <NumberField
+                        label="Clocking Angle"
+                        value={seg.tipFeature.angleDeg}
+                        unit="deg"
+                        min={-180}
+                        max={180}
+                        step={15}
+                        precision={0}
+                        tooltip="0° aligns with the notch cut plane; 90° pierces the lateral walls."
+                        onChange={(v) => setTipPin({ angleDeg: v })}
+                      />
+                    </div>
+                  </div>
+                )}
+              </Collapsible>
+            </>
+          )}
+
+          {tab === 'tx' && (
+            <>
+              <Collapsible title="Transmission Patterns">
+                <div className="row2">
+                  <SelectField
+                    label="Outer Pattern"
+                    value={seg.transmission.pattern}
+                    options={[
+                      { value: 'solid', label: 'Solid (rigid)' },
+                      { value: 'brickwork', label: 'Brickwork slots' },
+                      { value: 'discrete', label: 'Discrete rings' },
+                    ]}
+                    onChange={(v) => setTx({ pattern: v as TransmissionPattern })}
+                  />
+                  <SelectField
+                    label="Inner Pattern"
+                    value={seg.transmission.innerPattern ?? 'same'}
+                    options={[
+                      { value: 'same', label: 'Same as outer' },
+                      { value: 'solid', label: 'Solid (rigid)' },
+                      { value: 'brickwork', label: 'Brickwork slots' },
+                      { value: 'discrete', label: 'Discrete rings' },
+                    ]}
+                    onChange={(v) => setTx({ innerPattern: v as 'same' | TransmissionPattern })}
+                  />
+                </div>
+
+                <div className="row2">
+                  <NumberField
+                    label="Transmission Length"
+                    value={seg.transmission.length}
+                    unit="mm"
+                    min={0}
+                    max={1500}
+                    step={2}
+                    precision={1}
+                    onChange={(v) => setTx({ length: v })}
+                  />
+                  <NumberField
+                    label="Kerf Width"
+                    value={seg.transmission.kerf}
+                    unit="mm"
+                    min={0.02}
+                    max={3}
+                    step={0.05}
+                    precision={2}
+                    onChange={(v) => setTx({ kerf: v })}
+                  />
+                </div>
+
+                {anyFlexTx && (
+                  <>
+                    <div className="row2">
+                      <NumberField
+                        label="Axial Pitch"
+                        value={seg.transmission.pitch}
+                        unit="mm"
+                        min={0.2}
+                        max={25}
+                        step={0.1}
+                        precision={2}
+                        onChange={(v) => setTx({ pitch: v })}
+                      />
+                      <NumberField
+                        label="Cuts / Rev"
+                        value={seg.transmission.cutsPerRev}
+                        min={2}
+                        max={12}
+                        step={1}
+                        precision={0}
+                        onChange={(v) => setTx({ cutsPerRev: Math.max(2, Math.round(v)) })}
+                      />
+                    </div>
+                    <div className="row2">
+                      <NumberField
+                        label="Separation Angle"
+                        value={seg.transmission.separationDeg}
+                        unit="deg"
+                        min={2}
+                        max={90}
+                        step={2}
+                        precision={0}
+                        tooltip="Circumferential solid post half-angle / spacing."
+                        onChange={(v) => setTx({ separationDeg: v })}
+                      />
+                      <NumberField
+                        label="Overlap Angle"
+                        value={seg.transmission.overlapDeg}
+                        unit="deg"
+                        min={0}
+                        max={60}
+                        step={2}
+                        precision={0}
+                        onChange={(v) => setTx({ overlapDeg: v })}
+                      />
+                    </div>
+                    <div className="row2">
+                      <NumberField
+                        label="Levels / Segment"
+                        value={seg.transmission.levels}
+                        min={1}
+                        max={24}
+                        step={1}
+                        precision={0}
+                        onChange={(v) => setTx({ levels: Math.max(1, Math.round(v)) })}
+                      />
+                      <NumberField
+                        label="Segment Gap (0=auto)"
+                        value={seg.transmission.gap}
+                        unit="mm"
+                        min={0}
+                        max={50}
+                        step={0.5}
+                        precision={1}
+                        onChange={(v) => setTx({ gap: v })}
+                      />
+                    </div>
+                    <div className="row2">
+                      <NumberField
+                        label="Riffle Angle"
+                        value={seg.transmission.riffleDeg}
+                        unit="deg"
+                        min={0}
+                        max={180}
+                        step={5}
+                        precision={1}
+                        onChange={(v) => setTx({ riffleDeg: v })}
+                      />
+                      <NumberField
+                        label="Max Path κ"
+                        value={seg.transmission.maxCurvature * 1000}
+                        unit="1/m"
+                        min={0}
+                        max={200}
+                        step={1}
+                        precision={1}
+                        onChange={(v) => setTx({ maxCurvature: v / 1000 })}
+                      />
+                    </div>
+                  </>
+                )}
+              </Collapsible>
+
+              <Collapsible title="Transmission Readout">
+                <div className="metric-grid">
+                  <div className="metric">
+                    <div className="v mono">{txOuter.meta.segments} × {txOuter.meta.levels}</div>
+                    <div className="l">Segments × levels</div>
+                  </div>
+                  <div className="metric">
+                    <div className="v mono">{txOuter.meta.minFeature.toFixed(2)} mm</div>
+                    <div className="l">Min feature</div>
+                  </div>
+                  <div className="metric">
+                    <div className="v mono">{(txOuter.meta.achievableCurvature * 1000).toFixed(1)} 1/m</div>
+                    <div className="l">Bend capacity</div>
+                  </div>
+                  <div className="metric">
+                    <div className="v mono">{txOuter.meta.gap.toFixed(2)} mm</div>
+                    <div className="l">Inter-segment gap</div>
                   </div>
                 </div>
-              </>
-            )}
-          </div>
+                {txOuter.notes.length > 0 && (
+                  <div className="help-text" style={{ marginTop: 8 }}>{txOuter.notes.join(' · ')}</div>
+                )}
+              </Collapsible>
+            </>
+          )}
 
-        </Collapsible>
+          {tab === 'limits' && (
+            <>
+              {res && (
+                <Collapsible title="Design Performance">
+                  <div className="metric-grid">
+                    <div className="metric">
+                      <div className="v mono">{(res.rmsError * seg.activeLength).toFixed(2)} mm ({(res.rmsError * 100).toFixed(1)}%)</div>
+                      <div className="l">RMS shape error</div>
+                    </div>
+                    <div className="metric">
+                      <div className="v mono">{fmt.mm(res.tipError)}</div>
+                      <div className="l">Tip position error</div>
+                    </div>
+                    <div className="metric">
+                      <div className="v mono" style={{ color: peakStrainUtil > 1 ? 'var(--error)' : undefined }}>
+                        {fmt.pct(peakStrainUtil)}
+                      </div>
+                      <div className="l">Peak strain util.</div>
+                    </div>
+                    <div className="metric">
+                      <div className="v mono">{fmt.mm(res.qDesign)}</div>
+                      <div className="l">Design stroke q</div>
+                    </div>
+                    <div className="metric">
+                      <div className="v mono" style={{ color: peakBucklingRatio > 1 ? 'var(--error)' : undefined }}>
+                        {peakBucklingRatio > 0 ? `${peakBucklingRatio.toFixed(2)}×` : '—'}
+                      </div>
+                      <div className="l">Max buckling h/h_crit</div>
+                    </div>
+                    <div className="metric">
+                      <div className="v mono">{res.tauDesign.toFixed(2)} N</div>
+                      <div className="l">Inner tension τ</div>
+                    </div>
+                  </div>
+                </Collapsible>
+              )}
 
-        <Collapsible title="Material library" defaultOpen={false}>
-          <SelectField label="Edit material" value={editMaterial} onChange={setEditMaterial} options={project.materials.map((m) => ({ value: m.id, label: m.name }))} />
-          <div className="row2">
-            <NumberField label="Young's modulus" value={material.E} onChange={(v) => onMaterialChange(material.id, { E: v })} unit="MPa" min={1} max={500000} precision={0} step={100} />
-            <NumberField label="Strain limit" value={material.strainLimit * 100} onChange={(v) => onMaterialChange(material.id, { strainLimit: v / 100 })} unit="%" min={0.05} max={100} precision={2} step={0.1} />
-          </div>
-          <div className="row2">
-            <NumberField label="Poisson ratio" value={material.nu} onChange={(v) => onMaterialChange(material.id, { nu: v })} min={0.05} max={0.49} precision={2} step={0.01} />
-            <NumberField label="Density" value={material.density} onChange={(v) => onMaterialChange(material.id, { density: v })} unit="g/cm³" min={0.1} max={25} precision={2} step={0.01} />
-          </div>
-          <p className="help-text">These values apply immediately to every segment using this material. Use measured datasheet values for your stock.</p>
-        </Collapsible>
+              <Collapsible title="Constraints & Print Bed">
+                <div className="row2">
+                  <NumberField
+                    label="Safety Factor"
+                    value={seg.safetyFactor}
+                    min={0.5}
+                    max={5}
+                    step={0.05}
+                    precision={2}
+                    tooltip="Divides material recoverable strain limit (1.0 = full allowable strain)."
+                    onChange={(v) => set({ safetyFactor: v })}
+                  />
+                  <NumberField
+                    label="Min Backbone"
+                    value={seg.minBackbone}
+                    unit="mm"
+                    min={0.05}
+                    max={5}
+                    step={0.05}
+                    precision={2}
+                    tooltip="Minimum residual uncut wall thickness opposite each notch."
+                    onChange={(v) => set({ minBackbone: v })}
+                  />
+                </div>
+                <div className="row2">
+                  <NumberField
+                    label="Max Depth / OD"
+                    value={seg.maxDepthFrac * 100}
+                    unit="%"
+                    min={20}
+                    max={98}
+                    step={1}
+                    precision={0}
+                    onChange={(v) => set({ maxDepthFrac: v / 100 })}
+                  />
+                  <NumberField
+                    label="Min Radial Clear."
+                    value={seg.minClearance}
+                    unit="mm"
+                    min={0}
+                    max={2}
+                    step={0.02}
+                    precision={2}
+                    onChange={(v) => set({ minClearance: v })}
+                  />
+                </div>
+                <Toggle
+                  label="Strict fabrication checks"
+                  checked={project.settings.strictFabrication}
+                  onChange={(v) => onUpdateProject((p) => ({ ...p, settings: { ...p.settings, strictFabrication: v } }))}
+                  hint="Treat thin walls/ribs as blocking errors"
+                />
+                <div className="row2" style={{ marginTop: 8 }}>
+                  <NumberField
+                    label="Print Bed Width"
+                    value={project.settings.bedWidth}
+                    unit="mm"
+                    min={50}
+                    max={1000}
+                    step={10}
+                    precision={0}
+                    onChange={(v) => onUpdateProject((p) => ({ ...p, settings: { ...p.settings, bedWidth: v } }))}
+                  />
+                  <NumberField
+                    label="Print Bed Depth"
+                    value={project.settings.bedHeight}
+                    unit="mm"
+                    min={50}
+                    max={1000}
+                    step={10}
+                    precision={0}
+                    onChange={(v) => onUpdateProject((p) => ({ ...p, settings: { ...p.settings, bedHeight: v } }))}
+                  />
+                </div>
+              </Collapsible>
 
-        <Collapsible title="Notes" defaultOpen={false}>
-          <textarea className="input" rows={4} value={cfg.notes} onChange={(e) => onChange({ notes: e.target.value }, false)} placeholder="Fabrication notes, revision, material lot…" />
-        </Collapsible>
-      </div>
-
-      <div className="insp-footer">
-        <div className="flex gap6" style={{ justifyContent: 'space-between' }}>
-          <Button size="sm" icon="copy" onClick={onDuplicate}>Duplicate</Button>
-          <Button size="sm" variant="danger" icon="trash" onClick={onDelete} disabled={project.segments.length <= 1}>Delete</Button>
+              {res && (res.errors.length > 0 || res.warnings.length > 0) && (
+                <Collapsible
+                  title="Segment Diagnostics"
+                  badge={
+                    <span className={`chip ${res.errors.length ? 'err' : 'warn'}`}>
+                      {res.errors.length + res.warnings.length}
+                    </span>
+                  }
+                >
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {res.errors.map((e, k) => (
+                      <div key={`e${k}`} className="callout err">{e}</div>
+                    ))}
+                    {res.warnings.map((w, k) => (
+                      <div key={`w${k}`} className="callout warn">{w}</div>
+                    ))}
+                  </div>
+                  <div style={{ marginTop: 8 }}>
+                    <Button size="xs" icon="alert" onClick={onOpenDiagnostics}>
+                      Open Diagnostics Drawer
+                    </Button>
+                  </div>
+                </Collapsible>
+              )}
+            </>
+          )}
         </div>
-        <div className="footer-note" style={{ borderTop: 'none', padding: '8px 0 0' }}>
-          Model: planar variable-curvature beam with strain-limited, maximum-stiffness notch design. Friction and manufacturing tolerances are not modelled.
-        </div>
       </div>
-    </div>
+    </aside>
   );
 }

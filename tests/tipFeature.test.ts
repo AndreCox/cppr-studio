@@ -3,6 +3,7 @@ import { PRINTED_DEMO } from '../src/core/defaults';
 import { designProject } from '../src/core/design/robot';
 import { buildSegmentTubes } from '../src/core/fab/build';
 import { buildTipExtension } from '../src/core/fab/tipFeature';
+import { unrolledHolePolygons } from '../src/core/fab/patterns';
 import type { Mesh } from '../src/core/fab/tubeMesh';
 
 function zRange(positions: number[]) {
@@ -16,7 +17,8 @@ function zRange(positions: number[]) {
 }
 
 function openEdges(mesh: Mesh): number {
-  const edges = new Map<string, number>();
+  const directed = new Map<string, number>();
+  const undirected = new Set<string>();
   const key = (i: number) => {
     const q = mesh.positions;
     return `${q[i * 3].toFixed(4)},${q[i * 3 + 1].toFixed(4)},${q[i * 3 + 2].toFixed(4)}`;
@@ -26,13 +28,19 @@ function openEdges(mesh: Mesh): number {
     for (let e = 0; e < 3; e++) {
       const a = k[e];
       const b = k[(e + 1) % 3];
-      const ek = a < b ? `${a}|${b}` : `${b}|${a}`;
-      edges.set(ek, (edges.get(ek) ?? 0) + 1);
+      const dk = `${a}->${b}`;
+      directed.set(dk, (directed.get(dk) ?? 0) + 1);
+      undirected.add(a < b ? `${a}|${b}` : `${b}|${a}`);
     }
   }
-  let open = 0;
-  for (const c of edges.values()) if (c !== 2) open++;
-  return open;
+  let bad = 0;
+  for (const ek of undirected) {
+    const [a, b] = ek.split('|');
+    if ((directed.get(`${a}->${b}`) ?? 0) !== 1 || (directed.get(`${b}->${a}`) ?? 0) !== 1) {
+      bad++;
+    }
+  }
+  return bad;
 }
 
 describe('tip cross-pin extension', () => {
@@ -126,12 +134,13 @@ describe('cross-pin holes in the laser pattern', () => {
     }
   });
 
-  it('exports circle entities for the holes', () => {
+  it('exports unrolled cylinder-intersection paths and closed polylines for the holes', () => {
     const svg = patternToSvg(patterns, 'test', 'cross-pin');
     const dxf = patternToDxf(patterns);
+    const totalRegions = patterns.reduce((a, p) => a + p.regions.length, 0);
     const totalHoles = patterns.reduce((a, p) => a + p.holes.length, 0);
-    expect((svg.match(/<circle /g) ?? []).length).toBe(totalHoles);
-    expect((dxf.match(/\nCIRCLE\n/g) ?? []).length).toBe(totalHoles);
+    expect((svg.match(/<path /g) ?? []).length).toBeGreaterThanOrEqual(totalRegions + totalHoles);
+    expect((dxf.match(/\nLWPOLYLINE\n/g) ?? []).length).toBeGreaterThanOrEqual(totalRegions + totalHoles + patterns.length);
   });
 
   it('removes the holes when the feature is disabled', () => {
@@ -139,5 +148,48 @@ describe('cross-pin holes in the laser pattern', () => {
     const noHoles = buildLaserPatterns(off, res, true);
     expect(noHoles.every((p) => p.holes.length === 0)).toBe(true);
     expect(noHoles.every((p) => p.length === p.activeEnd)).toBe(true);
+  });
+
+  it('uses an analytical O-grid mesh (<8000 tris) matching exact bore volume', () => {
+    const tube = { od: 10, id: 7.8 };
+    const ext = buildTipExtension(cfg, tube, 0);
+    expect(ext).not.toBeNull();
+    if (!ext) return;
+    const triCount = ext.triangles.length / 3;
+    expect(triCount).toBeLessThan(8000);
+    expect(openEdges(ext)).toBe(0);
+
+    // Exact solid collar minus perpendicular circular cross-bore volume via 200-step midpoint quadrature.
+    const R = tube.od / 2;
+    const a = tube.id / 2;
+    const r = cfg.tipFeature.holeDiameter / 2;
+    const collarVol = Math.PI * (R * R - a * a) * cfg.tipFeature.extension;
+    const steps = 200;
+    const du = (2 * r) / steps;
+    let boreVol = 0;
+    for (let i = 0; i < steps; i++) {
+      const u = -r + (i + 0.5) * du;
+      const chordSpan = 2 * Math.sqrt(Math.max(0, r * r - u * u));
+      const wallDepth = Math.sqrt(Math.max(0, R * R - u * u)) - Math.sqrt(Math.max(0, a * a - u * u));
+      boreVol += 2 * chordSpan * wallDepth * du;
+    }
+    const exactVol = collarVol - boreVol;
+    expect(ext.volume / exactVol).toBeGreaterThan(0.99);
+    expect(ext.volume / exactVol).toBeLessThan(1.01);
+  });
+
+  it('wraps unrolled laser hole intersections across u = 0/circ and preserves arc width', () => {
+    const seamCfg = { ...cfg, tipFeature: { ...cfg.tipFeature, enabled: true, angleDeg: 0, holeDiameter: 2.0 } };
+    const patterns = buildLaserPatterns(seamCfg, res, false);
+    const outer = patterns.find((p) => p.tube === 'outer')!;
+    const circ = 2 * Math.PI * outer.radius;
+    const rHole = seamCfg.tipFeature.holeDiameter / 2;
+    // Two seam-wrapped holes (0° split into [0, arc] & [circ-arc, circ]) + one at 180° (circ/2)
+    const polys = outer.holes.flatMap((h) => unrolledHolePolygons(h, outer.radius, circ));
+    expect(polys.length).toBe(3);
+    const halfArc = outer.radius * Math.asin(rHole / outer.radius);
+    const midPoly = polys.find((poly) => poly.every((p) => p.u > circ * 0.25 && p.u < circ * 0.75))!;
+    const uVals = midPoly.map((p) => p.u);
+    expect(Math.max(...uVals) - Math.min(...uVals)).toBeCloseTo(2 * halfArc, 3);
   });
 });

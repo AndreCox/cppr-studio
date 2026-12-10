@@ -98,9 +98,9 @@ export function buildReportHtml(project: Project, result: RobotResult): string {
               ${cfg.innerExtension > 0 ? `<tr><th>Inner handle extension</th><td>${mm(cfg.innerExtension, 0)} solid proximal length</td></tr>` : ''}
               ${(cfg.outerExtension ?? 0) > 0 ? `<tr><th>Outer solid extension</th><td>${mm(cfg.outerExtension, 0)} solid proximal length</td></tr>` : ''}
               ${cfg.transmission.coupler?.enabled ? `<tr><th>Solid proximal end section</th><td>+${mm(cfg.transmission.coupler.length, 0)} solid · ${cfg.transmission.coupler.tubes} tube(s) · part of the complete tube</td></tr>` : ''}
-              ${cfg.tipFeature?.enabled ? `<tr><th>Tip cross-pin</th><td>+${mm(cfg.tipFeature.extension, 1)} mm to both tips · Ø${mm(cfg.tipFeature.holeDiameter, 2)} mm diametric hole ${mm(cfg.tipFeature.holeDistance, 1)} mm from the tip · ${mm(cfg.tipFeature.angleDeg, 0)}°</td></tr>` : ''}
+              ${cfg.tipFeature?.enabled ? `<tr><th>Tip cross-pin</th><td>+${mm(cfg.tipFeature.extension, 1)} to both tips · Ø${mm(cfg.tipFeature.holeDiameter, 2)} diametric hole ${mm(cfg.tipFeature.holeDistance, 1)} from the tip · ${cfg.tipFeature.angleDeg.toFixed(0)}°</td></tr>` : ''}
               <tr><th>Cut profile</th><td>${cfg.cutType === 'chord' ? 'chord (milled/printed)' : 'radial (laser)'}</td></tr>
-              <tr><th>Strain limit / FS</th><td>${pct(cfg.strainLimitOverride ?? matO.strainLimit)} / ${cfg.safetyFactor}</td></tr>
+              <tr><th>Strain limit / FS</th><td>${cfg.strainLimitOverride != null ? pct(cfg.strainLimitOverride) : matO.id === matI.id ? pct(matO.strainLimit) : `${pct(matO.strainLimit)} (outer) / ${pct(matI.strainLimit)} (inner)`} / ${cfg.safetyFactor}</td></tr>
               <tr><th>Transmission length</th><td>${mm(cfg.transmission.length, 0)}</td></tr>
               <tr><th>Shape target</th><td>${esc(cfg.shape.kind === 'preset' ? cfg.shape.preset : 'custom waypoints')} · peak κ ${(cfg.shape.kappaMax * 1000).toFixed(1)} 1/m</td></tr>
             </table>
@@ -175,7 +175,7 @@ export function buildReportHtml(project: Project, result: RobotResult): string {
   ${segBlocks}
   <h2>Fabrication notes</h2>
   <ul class="method">
-    <li>3D printing: print each tube horizontally with layers running along the tube axis. The full + flex STL includes the transmission slot pattern (5° angular approximation); the active-section STL omits it.</li>
+    <li>3D printing: print each tube horizontally with layers running along the tube axis. The complete-tube STL includes exact transmission slots, proximal extensions/handles, and analytical cross-pin holes; the tip-only STL contains only the notched bending section (and optional tip collar).</li>
     <li>Laser cutting: use the unrolled SVG/DXF. Radial-notch designs are directly cuttable by tracing each rectangle through the wall; chord-notch designs require a 4-axis/milling process.</li>
     <li>The optional tip cross-pin extends both tube tips and cuts a diametric hole with openings 180° apart. Insert a 1.75 mm filament pin through the assembled tubes and trim or melt the ends to lock the tips. The holes are included in both the printed STLs and the laser patterns. The active bending section is the notched distal tip; the proximal transmission is the push-pull shaft that reaches back to the base. Fit its length to the upstream bend, not to an arbitrary long value.</li>
     <li>Bond the distal tips of each pair. Leave the proximal transmission sections free to slide through the lumens. The inner tube's solid handle extension is for manual pull/push and is included in the complete inner STL and pattern; align the distal tips when inserting it, so the inner handle protrudes behind the base by the extension.</li>
@@ -205,7 +205,7 @@ export function notchesCsv(project: Project, result: RobotResult): string {
         n.gInner.toFixed(4),
         (n.phiOuter * 180 / Math.PI).toFixed(1),
         (n.phiInner * 180 / Math.PI).toFixed(1),
-        (n.kappaTarget * 1000).toFixed(3),
+        n.kappaTarget.toFixed(6),
         n.strainOuterBackbone.toExponential(4),
         n.strainOuterCut.toExponential(4),
         n.strainInnerBackbone.toExponential(4),

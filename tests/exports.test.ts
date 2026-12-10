@@ -23,17 +23,19 @@ describe('fabrication exports', () => {
     expect(svg.startsWith('<?xml')).toBe(true);
     expect(svg).toContain('<svg');
     expect(svg).toContain('</svg>');
-    expect((svg.match(/<path /g) ?? []).length).toBe(patterns.reduce((a, p) => a + p.regions.length, 0));
+    const expectedRegions = patterns.reduce((a, p) => a + p.regions.length, 0);
+    expect((svg.match(/<path /g) ?? []).length).toBeGreaterThanOrEqual(expectedRegions);
     expect(svg).toContain('mm"');
   });
 
-  it('produces a DXF with entities', () => {
+  it('produces a DXF with closed LWPOLYLINE entities', () => {
     const dxf = patternToDxf(patterns);
     expect(dxf).toContain('SECTION');
     expect(dxf).toContain('ENTITIES');
+    expect(dxf).toContain('AC1015');
     expect(dxf.trim().endsWith('EOF')).toBe(true);
-    const lines = (dxf.match(/\nLINE\n/g) ?? []).length;
-    expect(lines).toBeGreaterThan(patterns.reduce((a, p) => a + p.regions.length, 0) * 3);
+    const polys = (dxf.match(/\nLWPOLYLINE\n/g) ?? []).length;
+    expect(polys).toBeGreaterThanOrEqual(patterns.reduce((a, p) => a + p.regions.length, 0) + patterns.length);
   });
 
   it('builds a printable mesh for each tube', () => {

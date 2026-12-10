@@ -111,12 +111,17 @@ export function transmissionDesign(
   const cuts: TransmissionCut[] = [];
   const leadIn = Math.min(1, Math.max(0.25, tr.kerf));
   const k = clamp(tr.kerf, 0.01, 10);
+  const pitchWasClamped = tr.pitch < k * 1.02;
   const pitch = Math.max(k * 1.02, tr.pitch);
+  const axialRib = Math.max(0, pitch - k);
+  if (pitchWasClamped) {
+    notes.push('Row pitch is close to the kerf; the rows may merge. Increase the pitch.');
+  }
 
   if (pattern === 'brickwork') {
     const n = Math.max(2, Math.round(tr.cutsPerRev));
-    const duty = clamp(0.5 + tr.overlapDeg / 90, 0.35, 0.9);
-    const slotSpan = ((TAU / n) * duty);
+    const overlapRad = clamp(tr.overlapDeg, 0, 120) * DEG;
+    const slotSpan = clamp(Math.PI / n + overlapRad, 3 * DEG, (TAU / n) * 0.95);
     const rows = Math.max(0, Math.floor((T - leadIn) / pitch));
     for (let r = 0; r < rows; r++) {
       const z0 = leadIn + r * pitch;
@@ -128,7 +133,7 @@ export function transmissionDesign(
       }
     }
     const arc = ((R + a) / 2) * (TAU / n - slotSpan);
-    const minFeature = Math.min(k, Math.max(0, arc));
+    const minFeature = Math.min(k, axialRib, Math.max(0, arc));
     if (minFeature < 0.35) {
       notes.push(
         `Smallest solid feature is ${minFeature.toFixed(2)} mm. FDM printers need ≈0.4 mm; ` +
@@ -155,34 +160,34 @@ export function transmissionDesign(
   const levels = Math.max(2, Math.round(tr.levels));
   const Lb = (levels - 1) * pitch + k;
   let gap = Math.max(0, tr.gap);
-  let achievable = 0;
-  if (gap > 0) {
-    const L = 2 * (Lb + gap);
-    achievable = (8 * clearance) / (L * L);
-  } else {
+  if (gap <= 0) {
     // Eq. (1) of the transmission paper: κ_max ≈ 8c / L², L = 2(Lb + g)
     const L = tr.maxCurvature > 1e-9 ? Math.sqrt((8 * clearance) / tr.maxCurvature) : Infinity;
     gap = Math.max(0, Number.isFinite(L) ? L / 2 - Lb : 0);
-    achievable = tr.maxCurvature;
   }
+  const Lfull = 2 * (Lb + gap);
+  const achievable = Lfull > 1e-9 ? (8 * clearance) / (Lfull * Lfull) : 0;
   const period = Lb + gap;
-  const segments = Math.max(0, Math.floor((T - leadIn + 1e-9) / period));
+  const segments = T - leadIn + 1e-9 >= Lb ? Math.max(0, Math.floor((T - leadIn + gap + 1e-9) / period)) : 0;
   const alpha = clamp(tr.separationDeg, 1, 120) * DEG;
-  const beta = clamp(tr.overlapDeg, 1, 120) * DEG;
+  const beta = n > 2 ? clamp(tr.overlapDeg, 1, 120) * DEG : 0;
   const perHalf = n / 2;
   const minSlot = 3 * DEG;
   let slotAngle = (Math.PI - alpha - (perHalf - 1) * beta) / perHalf;
   let betaAdj = beta;
   if (slotAngle <= minSlot) {
-    betaAdj = Math.max(0, (Math.PI - alpha - perHalf * minSlot) / Math.max(1, perHalf - 1));
-    slotAngle = minSlot;
+    if (perHalf > 1) {
+      betaAdj = Math.max(0, (Math.PI - alpha - perHalf * minSlot) / (perHalf - 1));
+    }
+    slotAngle = Math.max(1e-3, (Math.PI - alpha - (perHalf - 1) * betaAdj) / perHalf);
+    if (slotAngle < minSlot) {
+      slotAngle = Math.max(1e-3, (Math.PI - alpha) / perHalf);
+      betaAdj = 0;
+    }
     notes.push(
       'The requested overlap angle leaves too little slot width. Reduce α or β; β was clamped ' +
         `to ${(betaAdj / DEG).toFixed(1)}° so the slots remain open.`,
     );
-  }
-  if (pitch < k * 1.02) {
-    notes.push('Row pitch is close to the kerf; the rows may merge. Increase the pitch.');
   }
 
   const riffle = (tr.riffleDeg || 68.75) * DEG;
@@ -209,19 +214,19 @@ export function transmissionDesign(
   }
 
   const postArc = ((R + a) / 2) * alpha;
-  const bridgeArc = ((R + a) / 2) * betaAdj;
-  const minFeature = Math.min(k, postArc, bridgeArc);
+  const bridgeArc = perHalf > 1 ? ((R + a) / 2) * betaAdj : Infinity;
+  const minFeature = Math.min(k, axialRib, postArc, bridgeArc);
   if (minFeature < 0.35) {
     notes.push(
-      `Smallest solid feature is ${minFeature.toFixed(2)} mm (kerf ${k.toFixed(2)}, posts ` +
-        `${postArc.toFixed(2)}, bridges ${bridgeArc.toFixed(2)}). FDM printers need ≈0.4 mm; ` +
+      `Smallest solid feature is ${minFeature.toFixed(2)} mm (kerf ${k.toFixed(2)}, rib ${axialRib.toFixed(2)}, posts ` +
+        `${postArc.toFixed(2)}${perHalf > 1 ? `, bridges ${bridgeArc.toFixed(2)}` : ''}). FDM printers need ≈0.4 mm; ` +
         'increase the kerf or use a coarser pattern for printed transmissions.',
     );
   }
   if (gap === 0 && achievable < tr.maxCurvature - 1e-9) {
     notes.push(
-      `The requested curvature ${(tr.maxCurvature * 1000).toFixed(1)} 1/m needs a solid gap; ` +
-        `the pattern currently allows ${(achievable * 1000).toFixed(1)} 1/m. Increase the pitch or reduce the curvature requirement.`,
+      `Bending segment length Lb (${Lb.toFixed(2)} mm) limits achievable curvature to ${(achievable * 1000).toFixed(1)} 1/m, ` +
+        `below the requested ${(tr.maxCurvature * 1000).toFixed(1)} 1/m. Reduce pitch or rows/segment, or reduce the curvature requirement.`,
     );
   }
 

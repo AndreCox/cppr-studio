@@ -16,6 +16,7 @@ interface Props {
   open: boolean;
   onToggleOpen: () => void;
   height: number;
+  onDragStart?: (e: React.PointerEvent) => void;
 }
 
 function utilColour(u: number): string {
@@ -25,9 +26,10 @@ function utilColour(u: number): string {
 }
 
 export function BottomPanel(props: Props) {
-  const { tab, onTab, cfg, res, project, result, selectedNotch, onSelectNotch, open, onToggleOpen, height } = props;
+  const { tab, onTab, cfg, res, project, result, selectedNotch, onSelectNotch, open, onToggleOpen, height, onDragStart } = props;
   return (
     <div className="bottom-panel" style={{ height: open ? height : 38 }}>
+      {open && onDragStart && <div className="resize-handle" onPointerDown={onDragStart} title="Drag to resize drawer" />}
       <div className="bottom-head">
         <button type="button" className={`bottom-tab ${tab === 'notches' ? 'on' : ''}`} onClick={() => { onTab('notches'); if (!open) onToggleOpen(); }}>
           <Icon name="table" className="sm" /> Notch schedule
@@ -110,7 +112,7 @@ function NotchTable({ res, selected, onSelect }: { res: SegmentResult; selected:
               <td className="num">{(n.strainMax * 100).toFixed(2)}%</td>
               <td style={{ minWidth: 120 }}>
                 <div className="flex gap6">
-                  <div style={{ flex: 1, height: 6, borderRadius: 4, background: '#eef2f7', overflow: 'hidden' }}>
+                  <div style={{ flex: 1, height: 6, borderRadius: 4, background: 'var(--panel-3)', overflow: 'hidden' }}>
                     <div style={{ width: `${Math.min(100, n.strainUtilisation * 100)}%`, height: '100%', background: utilColour(n.strainUtilisation) }} />
                   </div>
                   <span className="tiny mono" style={{ width: 34, textAlign: 'right' }}>{(n.strainUtilisation * 100).toFixed(0)}%</span>
@@ -172,7 +174,7 @@ function MiniChart({
   return (
     <div className="chart-card">
       <h4><span>{title}</span><span className="faint" style={{ textTransform: 'none', letterSpacing: 0 }}>{yLabel}</span></h4>
-      <svg viewBox={`0 0 ${W} ${H}`} className="chart-svg" preserveAspectRatio="none">
+      <svg viewBox={`0 0 ${W} ${H}`} className="chart-svg" preserveAspectRatio="xMidYMid meet">
         {ticks.map((t, i) => (
           <g key={i}>
             <line x1={m.l} y1={py(t)} x2={W - m.r} y2={py(t)} className="grid" />
@@ -219,8 +221,8 @@ function Charts({ res, cfg }: { res: SegmentResult; cfg: SegmentConfig }) {
       <MiniChart
         title="Notch depths"
         bars={res.notches.flatMap((n) => [
-          { x: n.index + 2, y: n.gOuter, color: '#60a5fa' },
-          { x: n.index + 2.35, y: n.gInner, color: '#fb923c' },
+          { x: n.index + 0.82, y: n.gOuter, color: '#60a5fa' },
+          { x: n.index + 1.18, y: n.gInner, color: '#fb923c' },
         ])}
         xLabel="notch # (blue outer · orange inner)" yLabel="mm"
       />

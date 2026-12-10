@@ -2,14 +2,40 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
-import type { Project, RobotResult } from '../core/types';
+import type { Project, RobotResult, SegmentConfig, SegmentResult } from '../core/types';
 import { assembleRobot } from '../core/design/robot';
 import { buildCosseratAssembly } from '../core/cosserat/assembly';
-import { buildSegmentTubes, type TubeBuild } from '../core/fab/build';
+import { buildSegmentTubes, type SegmentFab, type TubeBuild } from '../core/fab/build';
 import type { CosseratResult, SolverMode } from '../core/cosserat/solver';
-import { IconButton } from './ui';
+import type { CosseratPhysicsMode } from '../state/useCosserat';
+import { IconButton, Segmented, Toggle } from './ui';
 
 import { SEGMENT_COLORS as COLORS } from '../lib/colors';
+
+export function mapActiveTubeArc(
+  z: number,
+  activeBase: number,
+  activeTubeLength: number,
+  curveLen: number,
+): { region: 'back' | 'active' | 'tip'; value: number } {
+  if (z <= activeBase) {
+    return { region: 'back', value: activeBase - z };
+  }
+  if (z <= activeBase + activeTubeLength) {
+    const t = (z - activeBase) / Math.max(1e-6, activeTubeLength);
+    return { region: 'active', value: t * curveLen };
+  }
+  return { region: 'tip', value: z - (activeBase + activeTubeLength) };
+}
+
+const fabCache = new WeakMap<SegmentConfig, { res: SegmentResult; fab: SegmentFab }>();
+function getCachedSegmentTubes(cfg: SegmentConfig, res: SegmentResult): SegmentFab {
+  const hit = fabCache.get(cfg);
+  if (hit && hit.res === res) return hit.fab;
+  const fab = buildSegmentTubes(cfg, res, { includeTransmission: true });
+  fabCache.set(cfg, { res, fab });
+  return fab;
+}
 
 interface Props {
   project: Project;
@@ -20,6 +46,13 @@ interface Props {
   solverMode: SolverMode;
   cosserat: CosseratResult | null;
   theme: 'light' | 'dark';
+  viewContext?: 'robot' | 'stiffness';
+  bendingMode?: CosseratPhysicsMode;
+  onBendingModeChange?: (m: CosseratPhysicsMode) => void;
+  gravityEnabled?: boolean;
+  onGravityChange?: (v: boolean) => void;
+  cosseratPending?: boolean;
+  cosseratError?: string | null;
   /** Tip force arrow, in world coordinates. */
   tipForce?: { vector: [number, number, number]; magnitude: number };
   /** Unloaded tip position for the baseline marker and displacement line. */
@@ -30,7 +63,10 @@ interface Props {
 
 export function Robot3D({
   project, result, fraction, selectedSegmentId, onSelectSegment,
-  solverMode, cosserat, theme, tipForce, baselineTip, baselineShape,
+  solverMode, cosserat, theme,
+  viewContext = 'robot', bendingMode = 'analytic', onBendingModeChange,
+  gravityEnabled = false, onGravityChange, cosseratPending = false, cosseratError = null,
+  tipForce, baselineTip, baselineShape,
 }: Props) {
   const mountRef = useRef<HTMLDivElement>(null);
   const sceneRef = useRef<THREE.Scene | null>(null);
@@ -39,6 +75,7 @@ export function Robot3D({
   const controlsRef = useRef<OrbitControls | null>(null);
   const robotGroupRef = useRef<THREE.Group | null>(null);
   const gridRef = useRef<THREE.GridHelper | null>(null);
+  const groundMatRef = useRef<THREE.ShadowMaterial | null>(null);
   const axesRef = useRef<THREE.Group | null>(null);
   const fitRef = useRef<(() => void) | null>(null);
   const viewRef = useRef<((preset: 'iso' | 'front' | 'side' | 'top') => void) | null>(null);
@@ -127,9 +164,11 @@ export function Robot3D({
     scene.add(rim);
 
     const dark = theme === 'dark';
+    const groundMat = new THREE.ShadowMaterial({ color: dark ? 0x000000 : 0x0f172a, opacity: dark ? 0.42 : 0.18 });
+    groundMatRef.current = groundMat;
     const ground = new THREE.Mesh(
       new THREE.CircleGeometry(340, 72),
-      new THREE.ShadowMaterial({ color: dark ? 0x000000 : 0x0f172a, opacity: dark ? 0.42 : 0.18 }),
+      groundMat,
     );
     ground.position.z = -0.12;
     ground.receiveShadow = true;
@@ -227,6 +266,7 @@ export function Robot3D({
       controlsRef.current = null;
       robotGroupRef.current = null;
       gridRef.current = null;
+      groundMatRef.current = null;
       axesRef.current = null;
       viewRef.current = null;
     };
@@ -255,7 +295,7 @@ export function Robot3D({
       if (pts.length < 2) return;
       const res = result.segments.find((r) => r.segmentId === cfg.id);
       if (!res) return;
-      const fab = buildSegmentTubes(cfg, res, { includeTransmission: true });
+      const fab = getCachedSegmentTubes(cfg, res);
       const colorBase = new THREE.Color(COLORS[idx % COLORS.length]);
       const baseQ = new THREE.Quaternion(seg.base.quaternion[0], seg.base.quaternion[1], seg.base.quaternion[2], seg.base.quaternion[3]).normalize();
       const baseT = new THREE.Vector3(0, 0, 1).applyQuaternion(baseQ).normalize();
@@ -341,6 +381,7 @@ export function Robot3D({
           B: a.B.clone().lerp(b.B, w).normalize(),
         };
       };
+      const curveLen = cum[cum.length - 1] ?? res.activeTubeLength;
       const makeDeformed = (tube: TubeBuild, activeBase: number) => {
         const pos = tube.mesh.positions;
         const out = new Float32Array(pos.length);
@@ -352,17 +393,17 @@ export function Robot3D({
           const z = pos[i + 2];
           let world: THREE.Vector3;
           let c = colorBase;
-          if (z <= activeBase) {
-            const back = backwardFrameAt(activeBase - z);
+          const mapped = mapActiveTubeArc(z, activeBase, res.activeTubeLength, curveLen);
+          if (mapped.region === 'back') {
+            const back = backwardFrameAt(mapped.value);
             world = back.p.clone().addScaledVector(back.N, x).addScaledVector(back.B, y);
             c = dark;
-          } else if (z <= activeBase + res.activeTubeLength) {
-            const f = frameAt(z - activeBase);
+          } else if (mapped.region === 'active') {
+            const f = frameAt(mapped.value);
             world = f.p.clone().addScaledVector(f.N, x).addScaledVector(f.B, y);
           } else {
             const last = frames[frames.length - 1];
-            const extra = z - (activeBase + res.activeTubeLength);
-            world = last.p.clone().addScaledVector(last.T, extra).addScaledVector(last.N, x).addScaledVector(last.B, y);
+            world = last.p.clone().addScaledVector(last.T, mapped.value).addScaledVector(last.N, x).addScaledVector(last.B, y);
           }
           out[i] = world.x; out[i + 1] = world.y; out[i + 2] = world.z;
           colors[i] = c.r; colors[i + 1] = c.g; colors[i + 2] = c.b;
@@ -451,6 +492,32 @@ export function Robot3D({
     if (axesRef.current) axesRef.current.visible = showAxes;
   }, [showAxes]);
 
+  useEffect(() => {
+    const scene = sceneRef.current;
+    if (!scene) return;
+    const dark = theme === 'dark';
+    if (groundMatRef.current) {
+      groundMatRef.current.color.setHex(dark ? 0x000000 : 0x0f172a);
+      groundMatRef.current.opacity = dark ? 0.42 : 0.18;
+      groundMatRef.current.needsUpdate = true;
+    }
+    const oldGrid = gridRef.current;
+    if (oldGrid) {
+      scene.remove(oldGrid);
+      oldGrid.geometry.dispose();
+      const gm = oldGrid.material;
+      if (Array.isArray(gm)) gm.forEach((m) => m.dispose());
+      else gm.dispose();
+    }
+    const nextGrid = new THREE.GridHelper(400, 40, dark ? 0x2b3d59 : 0xb8c6d8, dark ? 0x17253a : 0xdde6f0);
+    nextGrid.rotation.x = Math.PI / 2;
+    (nextGrid.material as THREE.Material).transparent = true;
+    (nextGrid.material as THREE.Material).opacity = dark ? 0.5 : 0.38;
+    nextGrid.visible = showGrid;
+    gridRef.current = nextGrid;
+    scene.add(nextGrid);
+  }, [theme, showGrid]);
+
   return (
     <div className="canvas-wrap" ref={mountRef}>
       {error && (
@@ -462,29 +529,68 @@ export function Robot3D({
           <p>Complete the segment design to see the actuated robot.</p>
         </div>
       )}
-      <div className="view-overlay" style={{ pointerEvents: 'none' }}>
-        <div className="overlay-card scene-legend">
-          {project.segments.filter((s) => s.enabled).map((s, i) => {
-            const ss = assembly.worldSegments.find((w) => w.segmentId === s.id);
-            return (
-              <button
-                key={s.id}
-                type="button"
-                className="item"
-                style={{ pointerEvents: 'auto', background: 'none', border: 'none', padding: 0, cursor: 'pointer', opacity: s.id === selectedSegmentId ? 1 : 0.75 }}
-                onClick={() => onSelectSegment(s.id)}
-              >
-                <span className="line" style={{ background: COLORS[i % COLORS.length] }} />
-                <span style={{ fontWeight: s.id === selectedSegmentId ? 600 : 400 }}>{s.name}</span>
-                <span className="faint">{ss ? `${s.notches} notches` : ''}</span>
-                <span className="faint">{`${s.activeLength.toFixed(0)} mm`}</span>
-              </button>
-            );
-          })}
-          <div className="item faint" style={{ marginTop: 2 }}>drag to orbit · scroll to zoom</div>
+      <div className="view-overlay" style={{ pointerEvents: 'none', right: 10 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: 10, width: '100%' }}>
+          <div className="overlay-card scene-legend">
+            {project.segments.filter((s) => s.enabled).map((s, i) => {
+              const ss = assembly.worldSegments.find((w) => w.segmentId === s.id);
+              return (
+                <button
+                  key={s.id}
+                  type="button"
+                  className="item"
+                  style={{ pointerEvents: 'auto', background: 'none', border: 'none', padding: 0, cursor: 'pointer', opacity: s.id === selectedSegmentId ? 1 : 0.75 }}
+                  onClick={() => onSelectSegment(s.id)}
+                >
+                  <span className="line" style={{ background: COLORS[i % COLORS.length] }} />
+                  <span style={{ fontWeight: s.id === selectedSegmentId ? 600 : 400 }}>{s.name}</span>
+                  <span className="faint">{ss ? `${s.notches} notches` : ''}</span>
+                  <span className="faint">{`${s.activeLength.toFixed(0)} mm`}</span>
+                </button>
+              );
+            })}
+            <div className="item faint" style={{ marginTop: 2 }}>drag to orbit · scroll to zoom</div>
+          </div>
+
+          {viewContext === 'robot' && onBendingModeChange && (
+            <div className="overlay-card scene-hud" style={{ pointerEvents: 'auto' }}>
+              <div className="flex gap8" style={{ flexWrap: 'wrap' }}>
+                <Segmented
+                  value={bendingMode}
+                  onChange={onBendingModeChange}
+                  options={[
+                    { value: 'analytic', label: 'Analytic' },
+                    { value: 'cosserat2d', label: 'Cosserat 2D' },
+                    { value: 'cosserat3d', label: 'Cosserat 3D' },
+                  ]}
+                />
+                {onGravityChange && (
+                  <Toggle
+                    label="Gravity"
+                    checked={bendingMode === 'cosserat3d' && gravityEnabled}
+                    onChange={onGravityChange}
+                    disabled={bendingMode !== 'cosserat3d'}
+                    hint="Include self-weight in 3D Cosserat solve"
+                  />
+                )}
+              </div>
+              {bendingMode !== 'analytic' && (
+                <div className={`solver-status ${cosseratError ? 'error' : cosseratPending ? 'pending' : cosserat?.converged ? 'ok' : cosserat ? 'warn' : ''}`}>
+                  <span className="solver-dot" />
+                  <span>
+                    {cosseratPending
+                      ? 'Solving Cosserat WASM…'
+                      : cosseratError
+                        ? cosseratError
+                        : cosserat
+                          ? `${cosserat.converged ? 'Converged' : 'Best effort'} · ${cosserat.iterations} it · ${cosserat.solveTimeMs.toFixed(0)} ms`
+                          : 'Waiting for design…'}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
         </div>
-
-
       </div>
 
       <div className="view-note">

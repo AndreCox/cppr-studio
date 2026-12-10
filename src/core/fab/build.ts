@@ -1,7 +1,7 @@
 import { sectionProps } from '../geometry/section';
 import { buildTubeMesh, meshToStlBinary, meshesToStlBinary, type Mesh, type MeshNotch } from './tubeMesh';
 import { transmissionDesign } from './transmission';
-import { buildTipExtension, mergeMeshes } from './tipFeature';
+import { buildTipExtension, getTipCollarAngles, mergeMeshes, resolveTipFeature } from './tipFeature';
 import type { SegmentConfig, SegmentResult } from '../types';
 
 const TAU = Math.PI * 2;
@@ -21,6 +21,8 @@ export interface TubeBuild {
   totalLength: number;
   od: number;
   id: number;
+  /** Actual cut list in the tube's local z coordinate, for the CAD STEP export. */
+  cuts: MeshNotch[];
 }
 
 export interface SegmentFab {
@@ -43,12 +45,8 @@ export interface SegmentFab {
   innerTotalLength: number;
 }
 
-const MESH_ANGLE_STEP = Math.PI / 36; // 5° — snapped transmission pattern for printing
-
 /**
- * Snap a transmission slot to the 5° mesh grid so every slot edge coincides
- * with a cylinder vertex. The laser file keeps the exact angles; the printed
- * mesh is a 5° angular approximation (well below the feature size of FDM).
+ * Exact transmission slot notches in mesh coordinates (zero angular quantization).
  */
 function transmissionMeshNotches(
   cfg: SegmentConfig,
@@ -56,22 +54,13 @@ function transmissionMeshNotches(
   radius: number,
 ): MeshNotch[] {
   const design = transmissionDesign(cfg, tube);
-  const out: MeshNotch[] = [];
-  for (const c of design.cuts) {
-    const start = Math.round((c.angleCenter - c.angleSpan / 2) / MESH_ANGLE_STEP) * MESH_ANGLE_STEP;
-    const end = Math.max(
-      start + MESH_ANGLE_STEP,
-      Math.round((c.angleCenter + c.angleSpan / 2) / MESH_ANGLE_STEP) * MESH_ANGLE_STEP,
-    );
-    out.push({
-      zCenter: 0.5 * (c.z0 + c.z1),
-      h: c.z1 - c.z0,
-      g: radius * (end - start) / 2,
-      cutAngle: 0.5 * (start + end),
-      cutType: 'radial',
-    });
-  }
-  return out;
+  return design.cuts.map((c) => ({
+    zCenter: 0.5 * (c.z0 + c.z1),
+    h: c.z1 - c.z0,
+    g: (radius * c.angleSpan) / 2,
+    cutAngle: c.angleCenter,
+    cutType: 'radial' as const,
+  }));
 }
 
 export function buildSegmentTubes(
@@ -125,13 +114,29 @@ export function buildSegmentTubes(
     ? transmissionMeshNotches(cfg, 'inner', innerGeom.od / 2).map((n) => ({ ...n, zCenter: n.zCenter + innerExtension }))
     : [];
 
-  const outerBase = buildTubeMesh(outerGeom, cfg.cutType, [...outerNotches, ...outerTx], outerTotalLength);
-  const innerBase = buildTubeMesh(innerGeom, cfg.cutType, [...innerNotches, ...innerTx], innerTotalLength);
-  const outerExt = buildTipExtension(cfg, outerGeom, outerTotalLength);
-  const innerExt = buildTipExtension(cfg, innerGeom, innerTotalLength);
+  const outerTipResolved = resolveTipFeature(cfg.tipFeature, outerGeom, outerTotalLength);
+  const innerTipResolved = resolveTipFeature(cfg.tipFeature, innerGeom, innerTotalLength);
+  const outerCollarAngles = outerTipResolved ? getTipCollarAngles(cfg, outerGeom, outerTotalLength) : [];
+  const innerCollarAngles = innerTipResolved ? getTipCollarAngles(cfg, innerGeom, innerTotalLength) : [];
+
+  const outerBase = buildTubeMesh(outerGeom, cfg.cutType, [...outerNotches, ...outerTx], outerTotalLength, {
+    omitTopCap: !!outerTipResolved,
+    extraTopAngles: outerCollarAngles,
+  });
+  const innerBase = buildTubeMesh(innerGeom, cfg.cutType, [...innerNotches, ...innerTx], innerTotalLength, {
+    omitTopCap: !!innerTipResolved,
+    extraTopAngles: innerCollarAngles,
+  });
+  const outerExt = outerTipResolved
+    ? buildTipExtension(cfg, outerGeom, outerTotalLength, { omitBottomCap: true })
+    : null;
+  const innerExt = innerTipResolved
+    ? buildTipExtension(cfg, innerGeom, innerTotalLength, { omitBottomCap: true })
+    : null;
   const outerMesh = outerExt ? mergeMeshes(outerBase, outerExt) : outerBase;
   const innerMesh = innerExt ? mergeMeshes(innerBase, innerExt) : innerBase;
-  const tipExtension = cfg.tipFeature?.enabled ? Math.max(0, cfg.tipFeature.extension) : 0;
+  const outerTipExtension = outerTipResolved ? outerTipResolved.extension : 0;
+  const innerTipExtension = innerTipResolved ? innerTipResolved.extension : 0;
 
   return {
     outer: {
@@ -139,20 +144,22 @@ export function buildSegmentTubes(
       mesh: outerMesh,
       notchCount: outerNotches.length,
       transmissionCuts: outerTx.length,
-      tipExtension,
-      totalLength: outerTotalLength + tipExtension,
+      tipExtension: outerTipExtension,
+      totalLength: outerTotalLength + outerTipExtension,
       od: outerGeom.od,
       id: outerGeom.id,
+      cuts: [...outerNotches, ...outerTx],
     },
     inner: {
       label: `${cfg.name} · inner tube${innerExtension > 0 ? ` (+${innerExtension} mm handle)` : ''}`,
       mesh: innerMesh,
       notchCount: innerNotches.length,
       transmissionCuts: innerTx.length,
-      tipExtension,
-      totalLength: innerTotalLength + tipExtension,
+      tipExtension: innerTipExtension,
+      totalLength: innerTotalLength + innerTipExtension,
       od: innerGeom.od,
       id: innerGeom.id,
+      cuts: [...innerNotches, ...innerTx],
     },
     activeStart,
     outerActiveStart,
@@ -160,8 +167,8 @@ export function buildSegmentTubes(
     outerExtension,
     innerExtension,
     leadIn,
-    totalLength: outerTotalLength + tipExtension,
-    innerTotalLength: innerTotalLength + tipExtension,
+    totalLength: outerTotalLength + outerTipExtension,
+    innerTotalLength: innerTotalLength + innerTipExtension,
   };
 }
 
@@ -200,22 +207,30 @@ export function buildAssemblyStl(
   parts: { cfg: SegmentConfig; res: SegmentResult; fab: SegmentFab }[],
   projectName: string,
   bedWidth = 200,
-): { content: Uint8Array; layout: { label: string; x: number; y: number; width: number; height: number }[] } {
+  bedHeight = 200,
+): {
+  content: Uint8Array;
+  layout: { label: string; x: number; y: number; width: number; height: number; fits: boolean }[];
+  overflow: boolean;
+} {
   const meshes: { mesh: Mesh; offsetX: number; offsetY: number; radius: number }[] = [];
-  const layout: { label: string; x: number; y: number; width: number; height: number }[] = [];
+  const layout: { label: string; x: number; y: number; width: number; height: number; fits: boolean }[] = [];
   let x = 2;
   let y = 2;
   let rowH = 0;
+  let overflow = false;
   for (const { fab } of parts) {
     for (const tube of [fab.outer, fab.inner]) {
       const width = tube.od;
-      if (x + width + 2 > bedWidth) {
+      if (x + width + 2 > bedWidth && x > 2) {
         x = 2;
         y += rowH + 4;
         rowH = 0;
       }
+      const fits = x + width <= bedWidth && y + tube.totalLength <= bedHeight;
+      if (!fits) overflow = true;
       meshes.push({ mesh: tube.mesh, offsetX: x + width / 2, offsetY: y, radius: tube.od / 2 });
-      layout.push({ label: tube.label, x, y, width, height: tube.totalLength });
+      layout.push({ label: tube.label, x, y, width, height: tube.totalLength, fits });
       x += width + 4;
       rowH = Math.max(rowH, tube.totalLength);
     }
@@ -223,6 +238,7 @@ export function buildAssemblyStl(
   return {
     content: meshesToStlBinary(meshes, projectName, { printOrientation: true }),
     layout,
+    overflow,
   };
 }
 

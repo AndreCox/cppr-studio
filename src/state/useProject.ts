@@ -90,6 +90,17 @@ export function useProject() {
     setHistory({ past: [], present: p, future: [] });
   }, []);
 
+  const recordCheckpoint = useCallback((snapshot: Project) => {
+    setHistory((h) => {
+      if (snapshot === h.present) return h;
+      return {
+        past: [...h.past.slice(-HISTORY_LIMIT + 1), snapshot],
+        present: h.present,
+        future: [],
+      };
+    });
+  }, []);
+
   const undo = useCallback(() => {
     setHistory((h) => {
       if (h.past.length === 0) return h;
@@ -132,11 +143,12 @@ export function useProject() {
       project: history.present,
       setProject,
       replaceProject,
+      recordCheckpoint,
       undo,
       redo,
       canUndo,
       canRedo,
     }),
-    [history.present, setProject, replaceProject, undo, redo, canUndo, canRedo],
+    [history.present, setProject, replaceProject, recordCheckpoint, undo, redo, canUndo, canRedo],
   );
 }

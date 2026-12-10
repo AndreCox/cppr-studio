@@ -88,4 +88,17 @@ describe('model comparison math', () => {
     expect(sectionFor(cosserat, segmentId)?.centerline).toHaveLength(3);
     expect(sectionFor(cosserat, 'missing')).toBeNull();
   });
+
+  it('un-flips negative-start localized Cosserat sections when initialFlipDeg = 180', () => {
+    const flipped = section();
+    flipped.centerline = [
+      [0, 0, 0],
+      [-0.5, 0, 10],
+      [-5, 0, 20],
+    ];
+    flipped.initialFlipDeg = 180;
+    const local = localizeSection(flipped);
+    expect(local.points[2].x).toBeCloseTo(5, 6);
+    expect(local.points[2].z).toBeCloseTo(20, 6);
+  });
 });

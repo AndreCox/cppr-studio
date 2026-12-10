@@ -25,18 +25,19 @@ export function analyticCurve(res: SegmentResult, fraction: number): CurvePoint[
  * Expresses a solved 3D section in its own base frame. The X–Z plane is the
  * bending plane used by the design canvas; Y is the out-of-plane deflection.
  */
-export function localizeSection(section: CosseratSectionResult): LocalCurve {
+export function localizeSection(section: CosseratSectionResult, flipDeg = section.initialFlipDeg ?? 0): LocalCurve {
   const base = section.leader[0];
   if (!base || section.centerline.length === 0) return { points: [], outOfPlane: 0 };
   const [px, py, pz] = section.centerline[0];
   const R = base.pose;
+  const flipSign = Math.abs(flipDeg) > 90 ? -1 : 1;
   let outOfPlane = 0;
   const points: CurvePoint[] = section.centerline.map(([x, y, z]) => {
     const dx = x - px;
     const dy = y - py;
     const dz = z - pz;
-    const lx = R[0][0] * dx + R[1][0] * dy + R[2][0] * dz;
-    const ly = R[0][1] * dx + R[1][1] * dy + R[2][1] * dz;
+    const lx = flipSign * (R[0][0] * dx + R[1][0] * dy + R[2][0] * dz);
+    const ly = flipSign * (R[0][1] * dx + R[1][1] * dy + R[2][1] * dz);
     const lz = R[0][2] * dx + R[1][2] * dy + R[2][2] * dz;
     outOfPlane = Math.max(outOfPlane, Math.abs(ly));
     return { x: lx, z: lz };

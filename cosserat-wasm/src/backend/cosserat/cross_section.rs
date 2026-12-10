@@ -5,7 +5,7 @@
 //! from the `-Y` side. The formulas are evaluated in metres; the public design
 //! is in millimetres and is converted by [`TubeProfile::from_config`].
 
-use crate::backend::Material;
+use crate::backend::{CutType, Material};
 use crate::config::Config;
 
 const EPS: f64 = 1e-15;
@@ -117,6 +117,74 @@ impl CrossSection {
             iy_m4: iy,
             iz_m4: iz,
             ix_m4: ix,
+        }
+    }
+
+    /// Builds the remaining wall of a radially-notched tube.
+    ///
+    /// `notch_depth` is the circumferential half-arc length removed from the
+    /// `-Y` side (`g = R * theta`, metres).
+    pub fn notched_radial(radius_outer: f64, radius_inner: f64, notch_depth: f64) -> Self {
+        let radius_outer = radius_outer.max(0.0);
+        let radius_inner = radius_inner.clamp(0.0, radius_outer);
+        if radius_outer <= EPS {
+            return Self {
+                area_m2: 0.0,
+                centroid_offset_m: 0.0,
+                iy_m4: 0.0,
+                iz_m4: 0.0,
+                ix_m4: 0.0,
+            };
+        }
+
+        let theta = (notch_depth / radius_outer).clamp(0.0, std::f64::consts::PI);
+        let alpha = std::f64::consts::PI - theta;
+        let r2 = radius_outer * radius_outer;
+        let a2 = radius_inner * radius_inner;
+        let r3 = r2 * radius_outer;
+        let a3 = a2 * radius_inner;
+        let r4 = r2 * r2;
+        let a4 = a2 * a2;
+
+        let (area, my, jy, jz) = if theta <= 0.0 {
+            let i = 0.25 * std::f64::consts::PI * (r4 - a4);
+            (std::f64::consts::PI * (r2 - a2), 0.0, i, i)
+        } else if theta < std::f64::consts::PI {
+            let s = theta.sin();
+            let s2 = (2.0 * theta).sin();
+            (
+                alpha * (r2 - a2),
+                (2.0 / 3.0) * s * (r3 - a3),
+                0.25 * (alpha + 0.5 * s2) * (r4 - a4),
+                0.25 * (alpha - 0.5 * s2) * (r4 - a4),
+            )
+        } else {
+            (0.0, 0.0, 0.0, 0.0)
+        };
+
+        let centroid_offset = if area.abs() > EPS { my / area } else { 0.0 };
+        let iy = jy.max(0.0);
+        let iz = (jz - area * centroid_offset * centroid_offset).max(0.0);
+        let ix = (iy + iz).max(0.0);
+
+        Self {
+            area_m2: area,
+            centroid_offset_m: centroid_offset,
+            iy_m4: iy,
+            iz_m4: iz,
+            ix_m4: ix,
+        }
+    }
+
+    pub fn notched_with_type(
+        radius_outer: f64,
+        radius_inner: f64,
+        notch_depth: f64,
+        cut_type: CutType,
+    ) -> Self {
+        match cut_type {
+            CutType::Chord => Self::notched(radius_outer, radius_inner, notch_depth),
+            CutType::Radial => Self::notched_radial(radius_outer, radius_inner, notch_depth),
         }
     }
 
@@ -396,6 +464,7 @@ fn natural_cubic_second_derivatives(x: &[f64], y: &[f64]) -> Vec<f64> {
 pub struct TubeProfile {
     pub radius_outer_m: f64,
     pub radius_inner_m: f64,
+    pub cut_type: CutType,
     pub depth_m: ScalarProfile,
     pub material: Material,
     /// When set, overrides the isotropic shear modulus (paper-parity mode).
@@ -411,9 +480,30 @@ impl TubeProfile {
         per_notch_mm: Option<&[f64]>,
         material: Material,
     ) -> Self {
+        Self::from_config_with_cut(
+            config,
+            radius_outer_mm,
+            radius_inner_mm,
+            depth_mm,
+            per_notch_mm,
+            material,
+            CutType::Chord,
+        )
+    }
+
+    pub fn from_config_with_cut(
+        config: &Config,
+        radius_outer_mm: f64,
+        radius_inner_mm: f64,
+        depth_mm: f64,
+        per_notch_mm: Option<&[f64]>,
+        material: Material,
+        cut_type: CutType,
+    ) -> Self {
         Self {
             radius_outer_m: radius_outer_mm * 1e-3,
             radius_inner_m: radius_inner_mm * 1e-3,
+            cut_type,
             depth_m: ScalarProfile::from_notch_samples(config, per_notch_mm, depth_mm),
             material,
             shear_modulus_override_pa: None,
@@ -430,9 +520,30 @@ impl TubeProfile {
         per_notch_mm: Option<&[f64]>,
         material: Material,
     ) -> Self {
+        Self::from_follower_config_with_cut(
+            config,
+            radius_outer_mm,
+            radius_inner_mm,
+            depth_mm,
+            per_notch_mm,
+            material,
+            CutType::Chord,
+        )
+    }
+
+    pub fn from_follower_config_with_cut(
+        config: &Config,
+        radius_outer_mm: f64,
+        radius_inner_mm: f64,
+        depth_mm: f64,
+        per_notch_mm: Option<&[f64]>,
+        material: Material,
+        cut_type: CutType,
+    ) -> Self {
         Self {
             radius_outer_m: radius_outer_mm * 1e-3,
             radius_inner_m: radius_inner_mm * 1e-3,
+            cut_type,
             depth_m: ScalarProfile::from_notch_samples_distal_to_proximal(
                 config,
                 per_notch_mm,
@@ -444,10 +555,11 @@ impl TubeProfile {
     }
 
     pub fn section_at(&self, x_m: f64) -> CrossSection {
-        CrossSection::notched(
+        CrossSection::notched_with_type(
             self.radius_outer_m,
             self.radius_inner_m,
             self.depth_m.value(x_m),
+            self.cut_type,
         )
     }
 
@@ -465,10 +577,20 @@ impl TubeProfile {
         }
         let depth = self.depth_m.value(x_m);
         let step = (1e-6 * self.radius_outer_m).max(1e-10);
-        let plus = CrossSection::notched(self.radius_outer_m, self.radius_inner_m, depth + step)
-            .centroid_offset_m;
-        let minus = CrossSection::notched(self.radius_outer_m, self.radius_inner_m, depth - step)
-            .centroid_offset_m;
+        let plus = CrossSection::notched_with_type(
+            self.radius_outer_m,
+            self.radius_inner_m,
+            depth + step,
+            self.cut_type,
+        )
+        .centroid_offset_m;
+        let minus = CrossSection::notched_with_type(
+            self.radius_outer_m,
+            self.radius_inner_m,
+            depth - step,
+            self.cut_type,
+        )
+        .centroid_offset_m;
         (plus - minus) / (2.0 * step) * depth_derivative
     }
 
@@ -500,21 +622,24 @@ pub struct SectionTubes {
 impl SectionTubes {
     pub fn from_design(section: &crate::backend::SectionDesign) -> Self {
         let config = &section.config;
-        let leader = TubeProfile::from_config(
+        let inner_material = section.inner_material.unwrap_or(section.material);
+        let leader = TubeProfile::from_config_with_cut(
             config,
             config.radius_outer as f64,
             config.outer_bore_radius() as f64,
             config.notch_depth_outer as f64,
             section.notch_depths_outer_mm.as_deref(),
             section.material,
+            section.cut_type,
         );
-        let follower = TubeProfile::from_follower_config(
+        let follower = TubeProfile::from_follower_config_with_cut(
             config,
             config.radius_inner as f64,
             config.inner_bore_radius() as f64,
             config.notch_depth_inner as f64,
             section.notch_depths_inner_mm.as_deref(),
-            section.material,
+            inner_material,
+            section.cut_type,
         );
         let length_m = config.segments.max(1) as f64
             * (config.notch_length as f64 + config.uncut_length as f64)
@@ -782,5 +907,33 @@ mod tests {
         assert!(close(profile.value(1.0), 2.0, 1e-12));
         assert_eq!(profile.derivative(0.0), 0.0);
         assert_eq!(profile.derivative(1.0), 0.0);
+    }
+
+    #[test]
+    fn radial_cut_matches_half_disk_at_ninety_degrees_and_distinct_inner_material() {
+        let r = 0.010;
+        let a = 0.007;
+        let radial_half = CrossSection::notched_radial(r, a, std::f64::consts::FRAC_PI_2 * r);
+        let chord_half = CrossSection::notched(r, a, r);
+        assert!(close(radial_half.area_m2, chord_half.area_m2, 1e-12));
+        assert!(close(radial_half.centroid_offset_m, chord_half.centroid_offset_m, 1e-12));
+        assert!(close(radial_half.iy_m4, chord_half.iy_m4, 1e-12));
+        assert!(close(radial_half.iz_m4, chord_half.iz_m4, 1e-12));
+
+        let deep_radial = CrossSection::notched_radial(r, a, 2.5 * r);
+        assert!(deep_radial.area_m2 > 0.0);
+        assert!(deep_radial.iz_m4 > 0.0);
+
+        let config = Config::new(10.0, 5.0, 3.0, 1.5, 5.0, 5.0, 4.0, 6.0, 3, 0.0);
+        let mut design = crate::backend::SectionDesign::new(config, Material::PLA);
+        design.inner_material = Some(Material {
+            youngs_modulus_pa: 60e9,
+            poisson_ratio: 0.33,
+            density_kg_m3: 6450.0,
+        });
+        design.cut_type = CutType::Radial;
+        let tubes = SectionTubes::from_design(&design);
+        assert!((tubes.follower.material.youngs_modulus_pa - 60e9).abs() < 1.0);
+        assert_eq!(tubes.leader.cut_type, CutType::Radial);
     }
 }
