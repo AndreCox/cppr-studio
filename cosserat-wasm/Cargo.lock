@@ -46,15 +46,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "cppr-core"
+version = "0.1.0"
+dependencies = [
+ "nalgebra",
+ "web-time",
+]
+
+[[package]]
 name = "cppr_cosserat_wasm"
 version = "0.1.0"
 dependencies = [
  "console_error_panic_hook",
- "nalgebra",
+ "cppr-core",
  "serde",
  "serde_json",
  "wasm-bindgen",
- "web-time",
 ]
 
 [[package]]

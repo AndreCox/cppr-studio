@@ -3,16 +3,12 @@
 //! The UI sends a compact JSON design (one entry per section) and receives the
 //! solved centerlines, section frame fields and solver diagnostics.
 
-pub mod backend;
-pub mod config;
-pub mod robot;
-
-use backend::cosserat::CosseratBackend;
-use backend::{
-    CutType, KinematicsBackend, Material, ModuleDesign, RobotDesign, RollDesign, SectionDesign,
+use cppr_core::design::{
+    BasePose, Config, CutType, Material, ModuleDesign, RobotDesign, RollDesign, SectionDesign,
 };
-use config::Config;
-use robot::BasePose;
+use cppr_core::models::cosserat::CosseratSolver;
+use cppr_core::models::cosserat::section::SolverSettings;
+use cppr_core::solver::ModelSolver;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::prelude::*;
 
@@ -144,7 +140,7 @@ pub fn solve_chain(input_json: &str) -> Result<String, JsValue> {
     if let Some(gravity) = input.gravity_m_s2 {
         design.gravity_world_m_s2 = gravity;
     }
-    let mut settings = backend::cosserat::solver::SolverSettings::default();
+    let mut settings = SolverSettings::default();
     if let Some(samples) = input.samples_per_notch {
         settings.samples_per_notch = samples.clamp(2, 32);
     }
@@ -160,7 +156,7 @@ pub fn solve_chain(input_json: &str) -> Result<String, JsValue> {
     if let Some(scale) = input.centroid_scale {
         settings.centroid_scale = scale.clamp(0.5, 2.0);
     }
-    let mut solver = CosseratBackend::new(settings);
+    let mut solver = CosseratSolver::new(settings).with_push_pull_limits(0.95, None);
     let descriptors = solver.controls(&design);
     let mut controls = solver.default_controls(&design);
     controls.gravity_enabled = input.gravity_enabled;

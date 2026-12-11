@@ -322,6 +322,20 @@ export function Inspector({
 
           {tab === 'shape' && (
             <>
+              {seg.customNotches && (
+                <div className="callout info" style={{ marginBottom: 10 }}>
+                  <div>
+                    Imported custom notch schedule active ({seg.customNotches.gOuter.length} notches,{' '}
+                    q = {seg.customNotches.qDesign.toFixed(2)} mm). Editing shape preset parameters will not alter
+                    depths until switched back.
+                  </div>
+                  <div style={{ marginTop: 6 }}>
+                    <Button size="xs" icon="rotate" onClick={() => set({ customNotches: undefined })}>
+                      Switch to shape-driven design
+                    </Button>
+                  </div>
+                </div>
+              )}
               <Collapsible title="Target Centerline">
                 <SelectField
                   label="Shape Mode"

@@ -100,9 +100,6 @@ function toMaterialPayload(material: Material): MaterialPayload {
 }
 
 function notchSign(notch: NotchResult): 1 | -1 {
-  if (Math.abs(notch.kappaTarget) > 1e-12) {
-    return notch.kappaTarget < 0 ? -1 : 1;
-  }
   return Math.abs(notch.phiOuter) < Math.PI / 2 ? -1 : 1;
 }
 

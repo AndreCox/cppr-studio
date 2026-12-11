@@ -47,6 +47,7 @@ const EPS = 1e-12;
 export function makeNotchPair(args: {
   index: number;
   kappaTarget: number;
+  sign?: 1 | -1;
   gOuter: number;
   gInner: number;
   h: number;
@@ -57,7 +58,7 @@ export function makeNotchPair(args: {
   EOuter: number;
   EInner: number;
 }): NotchPair {
-  const sign: 1 | -1 = args.kappaTarget >= 0 ? 1 : -1;
+  const sign: 1 | -1 = args.sign ?? (args.kappaTarget >= 0 ? 1 : -1);
   const gammaOuterBar = args.secOuter.gamma;
   const gammaInnerBar = args.secInner.gamma;
   const gammaOuter = -sign * gammaOuterBar;

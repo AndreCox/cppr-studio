@@ -106,6 +106,21 @@ export interface ShapeSpec {
   waypoints: { x: number; z: number }[];
 }
 
+export interface CustomNotchSchedule {
+  /** Per-notch outer cut depths gOuter, mm */
+  gOuter: number[];
+  /** Per-notch inner cut depths gInner, mm */
+  gInner: number[];
+  /** Design actuation displacement q, mm (positive = pull inner tube, negative = push) */
+  qDesign: number;
+  /** Outer notch axial length h, mm (defaults to activeLength * (1 - beta) / notches) */
+  notchLength?: number;
+  /** Rigid uncut length c, mm (defaults to activeLength * beta / notches) */
+  uncutLength?: number;
+  /** Outer neutral-axis orientation angle, rad (0 or Math.PI; defaults to 0 = outer backbone +X) */
+  phiOuter?: number;
+}
+
 export interface SegmentConfig {
   id: string;
   name: string;
@@ -142,6 +157,7 @@ export interface SegmentConfig {
   /** Minimum radial clearance between the two tubes, mm (used for validation) */
   minClearance: number;
   transmission: TransmissionConfig;
+  customNotches?: CustomNotchSchedule;
   notes: string;
 }
 

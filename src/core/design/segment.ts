@@ -342,9 +342,192 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
 
   const curve = compileDesiredCurve(cfg.shape, cfg.activeLength);
   const L = cfg.activeLength;
-  const n = Math.round(cfg.notches);
-  const l = (L * (1 - cfg.beta)) / n;
-  const c = (L * cfg.beta) / n;
+  const capacity = computeCapacity(ctx);
+  const custom = cfg.customNotches;
+  const isCustom = !!(custom && custom.gOuter.length > 0 && custom.gInner.length > 0);
+
+  let n: number;
+  let l: number;
+  let c: number;
+  let kappaTargets: number[] = [];
+  let customQDesign: number | null = null;
+
+  interface PlannedNotch {
+    gO: number;
+    gI: number;
+    h: number;
+    l: number;
+    c: number;
+    kappaSigned: number;
+    sign?: 1 | -1;
+    secO: SectionProps;
+    secI: SectionProps;
+    capped: boolean;
+    EIUnmatched: boolean;
+  }
+  const planned: PlannedNotch[] = [];
+
+  if (isCustom && custom) {
+    n = Math.min(custom.gOuter.length, custom.gInner.length);
+    const hCustom = custom.notchLength && custom.notchLength > 0 ? custom.notchLength : (L * (1 - cfg.beta)) / n;
+    l = hCustom;
+    c = custom.uncutLength !== undefined && custom.uncutLength >= 0 ? custom.uncutLength : (L * cfg.beta) / n;
+    const phiOuter = custom.phiOuter ?? 0;
+    const sign: 1 | -1 = Math.abs(phiOuter) < Math.PI / 2 ? -1 : 1;
+    customQDesign = custom.qDesign;
+    info.push('Using imported custom notch schedule (gOuter/gInner/qDesign).');
+
+    for (let j = 0; j < n; j++) {
+      const gO = clamp(custom.gOuter[j], 0, tableO.gPhysMax * 0.995);
+      const gI = clamp(custom.gInner[j], 0, tableI.gPhysMax * 0.995);
+      const secO = sectionProps(outer, cfg.cutType, gO);
+      const secI = sectionProps(inner, cfg.cutType, gI);
+      const EIOuter = ctx.EO * secO.Iyy;
+      const EIInner = ctx.EI * secI.Iyy;
+      const EIUnmatched = Math.abs(EIOuter - EIInner) / Math.max(1e-9, EIOuter, EIInner) > 0.06;
+      planned.push({
+        gO,
+        gI,
+        h: hCustom,
+        l,
+        c,
+        kappaSigned: 0,
+        sign,
+        secO,
+        secI,
+        capped: false,
+        EIUnmatched,
+      });
+    }
+  } else {
+    n = Math.round(cfg.notches);
+    l = (L * (1 - cfg.beta)) / n;
+    c = (L * cfg.beta) / n;
+
+    if (cfg.fitMode === 'sequential') {
+      kappaTargets = sequentialKappas(curve, n, L, l, c);
+    } else {
+      // Turn-matching: the notch must supply the desired curve's tangent change
+      // over its whole L/n segment, but it only bends over length l.  Sampling the
+      // raw curve curvature would under-bend the robot by a factor of (1 − β).
+      kappaTargets = [];
+      for (let j = 0; j < n; j++) {
+        const s0 = (L * j) / n;
+        const s1 = (L * (j + 1)) / n;
+        let turn = curve.poseAt(s1).psi - curve.poseAt(s0).psi;
+        while (turn > Math.PI) turn -= 2 * Math.PI;
+        while (turn < -Math.PI) turn += 2 * Math.PI;
+        kappaTargets.push(turn / Math.max(1e-9, l));
+      }
+    }
+    const kappaMaxDesired = kappaTargets.reduce((a, b) => Math.max(a, Math.abs(b)), 0);
+
+    if (kappaMaxDesired > capacity.kappa * 1.02) {
+      warnings.push(
+        `Desired curvature ${(kappaMaxDesired * 1000).toFixed(1)} 1/m exceeds the achievable ` +
+          `${(capacity.kappa * 1000).toFixed(1)} 1/m (min radius ${(1 / capacity.kappa).toFixed(1)} mm) ` +
+          `for this tube pair and strain limit. Reduce the bend, use a thinner wall or a higher-strain material.`,
+      );
+    }
+
+    const mIdx = kappaTargets.reduce(
+      (best, k, i) => (Math.abs(k) > Math.abs(kappaTargets[best]) ? i : best),
+      0,
+    );
+    let benchIdx = mIdx;
+    let benchmark = solveBenchmark(ctx, Math.abs(kappaTargets[benchIdx]));
+    if (!benchmark.feasible) {
+      errors.push(
+        `No valid notch depth: at the peak curvature ${(Math.abs(kappaTargets[mIdx]) * 1000).toFixed(1)} 1/m the strain limit ` +
+          `is exceeded even at the maximum allowed depth. Reduce the curvature or raise the strain limit.`,
+      );
+      return empty;
+    }
+    if (!benchmark.strainLimited) {
+      info.push(
+        'This shape is gentle: the strain limit is not the active constraint. Notch depths are set by ' +
+          'the stiffness/force trade-off, and the actuation force may be higher than a strain-limited design.',
+      );
+    }
+
+    interface NotchDesignEntry {
+      gO: number; gI: number; secO: SectionProps; secI: SectionProps;
+      d: number; alpha: number; capped: boolean; EIUnmatched: boolean; util: number;
+    }
+    const solveForAlpha = (alphaRef: number, kappaRef: number): NotchDesignEntry[] => {
+      const entries: NotchDesignEntry[] = [];
+      for (let j = 0; j < n; j++) {
+        const kAbs = Math.abs(kappaTargets[j]);
+        if (!(kAbs > 1e-9) || !(alphaRef > 0) || !(kappaRef > 1e-9)) {
+          const secO = tableO.at(0);
+          const secI = tableI.at(0);
+          entries.push({ gO: 0, gI: 0, secO, secI, d: 0, alpha: 0, capped: false, EIUnmatched: false, util: 0 });
+          continue;
+        }
+        const targetAlpha = alphaRef * (kAbs / kappaRef);
+        const aTop = evalPair(ctx, gMaxO, kAbs).alpha;
+        let gO: number;
+        let capped = false;
+        if (targetAlpha >= aTop) {
+          gO = gMaxO;
+          capped = true;
+        } else {
+          gO = bisect((x) => evalPair(ctx, x, kAbs).alpha - targetAlpha, 0, gMaxO);
+          if (Math.abs(gO - gMaxO) < 1e-6) capped = true;
+        }
+        const ev = evalPair(ctx, gO, kAbs);
+        const EIUnmatched = Math.abs(ev.EIOuter - ev.EIInner) / Math.max(ev.EIOuter, ev.EIInner) > 0.06;
+        entries.push({
+          gO, gI: ev.gInner, secO: ev.secOuter, secI: ev.secInner,
+          d: ev.d, alpha: ev.alpha, capped: capped || ev.gInnerMaxCapped, EIUnmatched, util: ev.util,
+        });
+      }
+      return entries;
+    };
+
+    let alphaRef = benchmark.alpha;
+    let kappaRef = Math.abs(kappaTargets[benchIdx]);
+    let designs = solveForAlpha(alphaRef, kappaRef);
+
+    // Oliver–Butler outer benchmark iteration: if a shallower notch exceeds the strain
+    // limit, re-benchmark on the highest-utilisation notch to tighten alphaRef.
+    for (let pass = 0; pass < 4; pass++) {
+      let worstIdx = -1;
+      let worstUtil = 1 + 1e-4;
+      for (let j = 0; j < n; j++) {
+        if (!designs[j].capped && designs[j].util > worstUtil) {
+          worstUtil = designs[j].util;
+          worstIdx = j;
+        }
+      }
+      if (worstIdx < 0) break;
+      const nextBench = solveBenchmark(ctx, Math.abs(kappaTargets[worstIdx]));
+      if (!nextBench.feasible) break;
+      benchIdx = worstIdx;
+      benchmark = nextBench;
+      alphaRef = nextBench.alpha;
+      kappaRef = Math.abs(kappaTargets[benchIdx]);
+      designs = solveForAlpha(alphaRef, kappaRef);
+    }
+
+    for (let j = 0; j < n; j++) {
+      const dsn = designs[j];
+      const kappaSigned = kappaTargets[j];
+      const kAbs = Math.abs(kappaSigned);
+      planned.push({
+        gO: dsn.gO,
+        gI: dsn.gI,
+        h: l * (1 + dsn.secO.gamma * kAbs),
+        l,
+        c,
+        kappaSigned,
+        secO: dsn.secO,
+        secI: dsn.secI,
+        capped: dsn.capped,
+        EIUnmatched: dsn.EIUnmatched,
+      });
+    }
+  }
 
   const desiredKappa: { s: number; kappa: number }[] = [];
   for (let i = 0; i <= 200; i++) {
@@ -352,150 +535,41 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
     desiredKappa.push({ s, kappa: curve.kappaAt(s) });
   }
 
-  let kappaTargets: number[];
-  if (cfg.fitMode === 'sequential') {
-    kappaTargets = sequentialKappas(curve, n, L, l, c);
-  } else {
-    // Turn-matching: the notch must supply the desired curve's tangent change
-    // over its whole L/n segment, but it only bends over length l.  Sampling the
-    // raw curve curvature would under-bend the robot by a factor of (1 − β).
-    kappaTargets = [];
-    for (let j = 0; j < n; j++) {
-      const s0 = (L * j) / n;
-      const s1 = (L * (j + 1)) / n;
-      let turn = curve.poseAt(s1).psi - curve.poseAt(s0).psi;
-      while (turn > Math.PI) turn -= 2 * Math.PI;
-      while (turn < -Math.PI) turn += 2 * Math.PI;
-      kappaTargets.push(turn / Math.max(1e-9, l));
-    }
-  }
-  const kappaMaxDesired = kappaTargets.reduce((a, b) => Math.max(a, Math.abs(b)), 0);
-
-  const capacity = computeCapacity(ctx);
-  if (kappaMaxDesired > capacity.kappa * 1.02) {
-    warnings.push(
-      `Desired curvature ${(kappaMaxDesired * 1000).toFixed(1)} 1/m exceeds the achievable ` +
-        `${(capacity.kappa * 1000).toFixed(1)} 1/m (min radius ${(1 / capacity.kappa).toFixed(1)} mm) ` +
-        `for this tube pair and strain limit. Reduce the bend, use a thinner wall or a higher-strain material.`,
-    );
-  }
-
-  const mIdx = kappaTargets.reduce(
-    (best, k, i) => (Math.abs(k) > Math.abs(kappaTargets[best]) ? i : best),
-    0,
-  );
-  let benchIdx = mIdx;
-  let benchmark = solveBenchmark(ctx, Math.abs(kappaTargets[benchIdx]));
-  if (!benchmark.feasible) {
-    errors.push(
-      `No valid notch depth: at the peak curvature ${(Math.abs(kappaTargets[mIdx]) * 1000).toFixed(1)} 1/m the strain limit ` +
-        `is exceeded even at the maximum allowed depth. Reduce the curvature or raise the strain limit.`,
-    );
-    return empty;
-  }
-  if (!benchmark.strainLimited) {
-    info.push(
-      'This shape is gentle: the strain limit is not the active constraint. Notch depths are set by ' +
-        'the stiffness/force trade-off, and the actuation force may be higher than a strain-limited design.',
-    );
-  }
-
-  interface NotchDesignEntry {
-    gO: number; gI: number; secO: SectionProps; secI: SectionProps;
-    d: number; alpha: number; capped: boolean; EIUnmatched: boolean; util: number;
-  }
-  const solveForAlpha = (alphaRef: number, kappaRef: number): NotchDesignEntry[] => {
-    const entries: NotchDesignEntry[] = [];
-    for (let j = 0; j < n; j++) {
-      const kAbs = Math.abs(kappaTargets[j]);
-      if (!(kAbs > 1e-9) || !(alphaRef > 0) || !(kappaRef > 1e-9)) {
-        const secO = tableO.at(0);
-        const secI = tableI.at(0);
-        entries.push({ gO: 0, gI: 0, secO, secI, d: 0, alpha: 0, capped: false, EIUnmatched: false, util: 0 });
-        continue;
-      }
-      const targetAlpha = alphaRef * (kAbs / kappaRef);
-      const aTop = evalPair(ctx, gMaxO, kAbs).alpha;
-      let gO: number;
-      let capped = false;
-      if (targetAlpha >= aTop) {
-        gO = gMaxO;
-        capped = true;
-      } else {
-        gO = bisect((x) => evalPair(ctx, x, kAbs).alpha - targetAlpha, 0, gMaxO);
-        if (Math.abs(gO - gMaxO) < 1e-6) capped = true;
-      }
-      const ev = evalPair(ctx, gO, kAbs);
-      const EIUnmatched = Math.abs(ev.EIOuter - ev.EIInner) / Math.max(ev.EIOuter, ev.EIInner) > 0.06;
-      entries.push({
-        gO, gI: ev.gInner, secO: ev.secOuter, secI: ev.secInner,
-        d: ev.d, alpha: ev.alpha, capped: capped || ev.gInnerMaxCapped, EIUnmatched, util: ev.util,
-      });
-    }
-    return entries;
-  };
-
-  let alphaRef = benchmark.alpha;
-  let kappaRef = Math.abs(kappaTargets[benchIdx]);
-  let designs = solveForAlpha(alphaRef, kappaRef);
-
-  // Oliver–Butler outer benchmark iteration: if a shallower notch exceeds the strain
-  // limit, re-benchmark on the highest-utilisation notch to tighten alphaRef.
-  for (let pass = 0; pass < 4; pass++) {
-    let worstIdx = -1;
-    let worstUtil = 1 + 1e-4;
-    for (let j = 0; j < n; j++) {
-      if (!designs[j].capped && designs[j].util > worstUtil) {
-        worstUtil = designs[j].util;
-        worstIdx = j;
-      }
-    }
-    if (worstIdx < 0) break;
-    const nextBench = solveBenchmark(ctx, Math.abs(kappaTargets[worstIdx]));
-    if (!nextBench.feasible) break;
-    benchIdx = worstIdx;
-    benchmark = nextBench;
-    alphaRef = nextBench.alpha;
-    kappaRef = Math.abs(kappaTargets[benchIdx]);
-    designs = solveForAlpha(alphaRef, kappaRef);
-  }
-
   // Build the notch pairs and the physical notch pattern.
   const notches: NotchPair[] = [];
   let z = 0;
   const notchResults: NotchResult[] = [];
   for (let j = 0; j < n; j++) {
-    const dsn = designs[j];
-    const kAbs = Math.abs(kappaTargets[j]);
-    const h = l * (1 + dsn.secO.gamma * kAbs);
-    const kappaSigned = kappaTargets[j];
+    const dsn = planned[j];
+    const kAbs = Math.abs(dsn.kappaSigned);
     const pair = makeNotchPair({
       index: j,
-      kappaTarget: kappaSigned,
+      kappaTarget: dsn.kappaSigned,
+      sign: dsn.sign,
       gOuter: dsn.gO,
       gInner: dsn.gI,
-      h,
-      l,
-      c,
+      h: dsn.h,
+      l: dsn.l,
+      c: dsn.c,
       secOuter: dsn.secO,
       secInner: dsn.secI,
       EOuter: ctx.EO,
       EInner: ctx.EI,
     });
     notches.push(pair);
-    const kO = kappaOuterOf(pair, kappaSigned);
-    const kI = kappaInnerOf(pair, kappaSigned);
-    const st = notchStrains(pair, kappaSigned);
+    const kO = kappaOuterOf(pair, dsn.kappaSigned);
+    const kI = kappaInnerOf(pair, dsn.kappaSigned);
+    const st = notchStrains(pair, dsn.kappaSigned);
     const util = Math.max(
       st.outerBackbone / allowO, st.outerCut / allowO,
       st.innerBackbone / allowI, st.innerCut / allowI,
     );
     const notch: NotchResult = {
       index: j,
-      zCenter: z + h / 2,
-      h,
-      l,
-      c,
+      zCenter: z + dsn.h / 2,
+      h: dsn.h,
+      l: dsn.l,
+      c: dsn.c,
       gOuter: dsn.gO,
       gInner: dsn.gI,
       gammaOuter: dsn.secO.gamma,
@@ -504,10 +578,10 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
       IInner: dsn.secI.Iyy,
       EIOuter: dsn.secO.Iyy * ctx.EO,
       EIInner: dsn.secI.Iyy * ctx.EI,
-      phiOuter: kappaSigned < 0 ? 0 : Math.PI,
-      phiInner: kappaSigned < 0 ? Math.PI : 0,
-      kappaTarget: kappaSigned,
-      kappaDesign: kappaSigned,
+      phiOuter: pair.sign < 0 ? 0 : Math.PI,
+      phiInner: pair.sign < 0 ? Math.PI : 0,
+      kappaTarget: dsn.kappaSigned,
+      kappaDesign: dsn.kappaSigned,
       kappaOuter: kO,
       kappaInner: kI,
       d: pair.d,
@@ -535,19 +609,26 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
       notch.warnings.push('Desired curvature exceeds the notch self-contact limit.');
     }
     notchResults.push(notch);
-    z += h + c;
+    z += dsn.h + dsn.c;
   }
 
-  const worstEI = notchResults.reduce((a, n) => {
-    if (n.gOuter <= 1e-9 && n.gInner <= 1e-9) return a;
-    return Math.max(a, Math.abs(n.EIOuter - n.EIInner) / Math.max(1e-9, n.EIOuter, n.EIInner));
+  const worstEI = notchResults.reduce((a, nr) => {
+    if (nr.gOuter <= 1e-9 && nr.gInner <= 1e-9) return a;
+    return Math.max(a, Math.abs(nr.EIOuter - nr.EIInner) / Math.max(1e-9, nr.EIOuter, nr.EIInner));
   }, 0);
   if (worstEI > 0.25) {
-    errors.push(
-      'The inner tube cannot match the outer notch rigidity (EI mismatch ' +
-        `${(worstEI * 100).toFixed(0)}%). Increase the inner tube wall or diameter, use a stiffer inner ` +
-        'material, or choose a tighter bend so the EI constraint is easier to satisfy.',
-    );
+    if (isCustom) {
+      warnings.push(
+        `Inner and outer notch flexural rigidities differ by ${(worstEI * 100).toFixed(0)}% ` +
+          '(expected for imported 3D Cosserat-optimized tube pairs).',
+      );
+    } else {
+      errors.push(
+        'The inner tube cannot match the outer notch rigidity (EI mismatch ' +
+          `${(worstEI * 100).toFixed(0)}%). Increase the inner tube wall or diameter, use a stiffer inner ` +
+          'material, or choose a tighter bend so the EI constraint is easier to satisfy.',
+      );
+    }
   } else if (worstEI > 0.08) {
     warnings.push(
       `Inner/outer notch EI mismatch reaches ${(worstEI * 100).toFixed(0)}%; the curvature profile will drift.`,
@@ -613,7 +694,7 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
     info.push('Some notches are shallower than 50 % of the cut limit; they will be relatively stiff.');
   }
 
-  const qDesign = actuationForKappas(notches, kappaTargets);
+  const qDesign = customQDesign !== null ? customQDesign : actuationForKappas(notches, kappaTargets);
   const designState = solveActuation(notches, qDesign, {
     lockout: cfg.firstNotchLockout,
     steps: 16,
@@ -629,6 +710,10 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
     const pair = notches[j];
     const kappaUsed =
       designState.converged && designState.kappas.length === n ? designState.kappas[j] : notch.kappaTarget;
+    if (isCustom) {
+      notch.kappaTarget = kappaUsed;
+      pair.kappaTarget = kappaUsed;
+    }
     const st = notchStrains(pair, kappaUsed);
     const util = Math.max(
       st.outerBackbone / allowO, st.outerCut / allowO,

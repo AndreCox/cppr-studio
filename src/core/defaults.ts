@@ -254,6 +254,15 @@ export function cloneSegment(s: SegmentConfig, name?: string): SegmentConfig {
         ? { ...s.transmission.coupler }
         : { enabled: false, tubes: 'outer', length: 0 },
     },
+    ...(s.customNotches
+      ? {
+          customNotches: {
+            ...s.customNotches,
+            gOuter: [...s.customNotches.gOuter],
+            gInner: [...s.customNotches.gInner],
+          },
+        }
+      : {}),
     tipFeature: { ...s.tipFeature },
   };
 }

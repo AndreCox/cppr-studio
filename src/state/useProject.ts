@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { Project, TipFeatureConfig } from '../core/types';
+import type { CustomNotchSchedule, Project, TipFeatureConfig } from '../core/types';
 import { cloneMaterials } from '../core/materials';
 import { PRINTED_DEMO, defaultSettings, defaultTransmission } from '../core/defaults';
 
@@ -18,6 +18,32 @@ export function normalizeProject(p: unknown): Project | null {
     settings: { ...defaultSettings(), ...(raw.settings ?? {}) },
     segments: raw.segments.map((s) => {
       const tf = (s.tipFeature ?? {}) as Partial<TipFeatureConfig>;
+      const cn = s.customNotches as Partial<CustomNotchSchedule> | undefined;
+      const customNotches: CustomNotchSchedule | undefined =
+        cn &&
+        Array.isArray(cn.gOuter) &&
+        Array.isArray(cn.gInner) &&
+        cn.gOuter.length > 0 &&
+        cn.gInner.length > 0 &&
+        cn.gOuter.every((v) => typeof v === 'number' && Number.isFinite(v)) &&
+        cn.gInner.every((v) => typeof v === 'number' && Number.isFinite(v)) &&
+        typeof cn.qDesign === 'number' &&
+        Number.isFinite(cn.qDesign)
+          ? {
+              gOuter: cn.gOuter.map(Number),
+              gInner: cn.gInner.map(Number),
+              qDesign: Number(cn.qDesign),
+              ...(typeof cn.notchLength === 'number' && Number.isFinite(cn.notchLength)
+                ? { notchLength: Number(cn.notchLength) }
+                : {}),
+              ...(typeof cn.uncutLength === 'number' && Number.isFinite(cn.uncutLength)
+                ? { uncutLength: Number(cn.uncutLength) }
+                : {}),
+              ...(typeof cn.phiOuter === 'number' && Number.isFinite(cn.phiOuter)
+                ? { phiOuter: Number(cn.phiOuter) }
+                : {}),
+            }
+          : undefined;
       return {
         ...s,
         innerExtension: s.innerExtension ?? 0,
@@ -32,6 +58,7 @@ export function normalizeProject(p: unknown): Project | null {
           innerPattern: s.transmission?.innerPattern ?? 'same',
           coupler: { ...defaultTransmission().coupler, ...(s.transmission?.coupler ?? {}) },
         },
+        customNotches,
       };
     }),
   } as Project;

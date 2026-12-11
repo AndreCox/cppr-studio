@@ -132,7 +132,8 @@ src/core/
 src/components/             React UI (2D shape, 3D, compare models, cross-section, pattern, fabricate, …)
 src/state/useProject.ts     undo/redo history and localStorage persistence
 src/wasm/pkg/               generated wasm-bindgen JS + wasm (committed)
-cosserat-wasm/              extracted Rust Cosserat crate and WASM wrapper
+crates/cppr-core/           shared cppr-core submodule (PCC + 3D Cosserat rod solver)
+cosserat-wasm/              WASM wrapper crate for cppr-core's 3D Cosserat solver
 tests/                      section, mechanics/design, mesh, export tests
 ```
 
@@ -148,7 +149,9 @@ npm run wasm:build rebuild the Rust Cosserat solver WASM (Rust + wasm-bindgen-cl
 
 ## References
 
-- K. Oliver-Butler, J. A. Childs, A. Daniel, D. C. Rucker, “Concentric Push–Pull Robots: Planar Modeling and Design,” *IEEE Transactions on Robotics* 38(2), 2022.
-- K. T. Dang, S. Qiu, C. Hatch, P. Connor, T. Qin, R. Alterovitz, R. J. Webster III, D. C. Rucker, “Design of Transmission Tubes for Surgical Concentric Push-Pull Robots,” *ISMR*, 2024.
+- K. Oliver-Butler, Z. H. Epps, and D. C. Rucker, “Concentric agonist-antagonist robots for minimally invasive surgeries,” *Proc. SPIE 10135, Medical Imaging 2017: Image-Guided Procedures, Robotic Interventions, and Modeling*, 1013511, 2017. DOI: [10.1117/12.2255549](https://doi.org/10.1117/12.2255549) (Piecewise-Constant Curvature / PCC kinematic model)
+- K. Oliver-Butler, J. A. Childs, A. Daniel, and D. C. Rucker, “Concentric Push–Pull Robots: Planar Modeling and Design,” *IEEE Transactions on Robotics* 38(2), pp. 1186–1200, 2022. DOI: [10.1109/TRO.2021.3104249](https://doi.org/10.1109/TRO.2021.3104249) (Planar variable-curvature & notch design model)
+- K. T. Dang, S. Qiu, C. Hatch, P. Connor, T. Qin, R. Alterovitz, R. J. Webster III, and D. C. Rucker, “Design of Transmission Tubes for Surgical Concentric Push-Pull Robots,” *ISMR*, 2024. (Transmission tube patterns)
+- M. Tummers, F. Boyer, V. Lebastard, A. Offermann, J. Troccaz, B. Rosa, and M. T. Chikhaoui, “Continuum concentric push-pull robots: A Cosserat rod model,” *The International Journal of Robotics Research* 44(2), pp. 216–246, 2025. DOI: [10.1177/02783649241263366](https://doi.org/10.1177/02783649241263366) (3D Cosserat rod solver)
 
 The two reference PDFs are kept locally for development and are not part of the public repository.

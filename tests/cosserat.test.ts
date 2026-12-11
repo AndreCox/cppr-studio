@@ -1,7 +1,9 @@
 import fs from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { LASER_DEMO, PAPER_NITINOL, PRINTED_DEMO, SINGLE_ARC } from '../src/core/defaults';
+import { defaultSettings, defaultTransmission, LASER_DEMO, makeSegment, PAPER_NITINOL, PRINTED_DEMO, SINGLE_ARC } from '../src/core/defaults';
 import { assembleRobot, designProject } from '../src/core/design/robot';
+import { cloneMaterials } from '../src/core/materials';
+import { normalizeProject } from '../src/state/useProject';
 import initWasm, { solve_chain } from '../src/wasm/pkg/cppr_cosserat_wasm.js';
 import {
   buildCosseratRequest,
@@ -327,5 +329,105 @@ describe('tip stiffness request', () => {
       tipLoadWorld: [0, 0, 0, 0.1, 0, 0],
     });
     expect((built.request as { tip_load_world: number[] }).tip_load_world).toEqual([0, 0, 0, 0.1, 0, 0]);
+  });
+});
+
+describe('custom notch schedules imported from external optimizers', () => {
+  it('preserves gOuter, gInner, phiOuter=0, and negative qDesign through normalize, design, and Cosserat solve', async () => {
+    const materials = cloneMaterials();
+    materials.push({
+      id: 'opt_pla',
+      name: 'PLA (Cosserat)',
+      E: 5390,
+      nu: 0.35,
+      strainLimit: 0.05,
+      density: 1.24,
+      color: '#c8b6d9',
+    });
+    const rawProject = {
+      version: 1,
+      name: 'Imported 2-section PLA curve',
+      author: 'cppr_curve_optimization',
+      createdAt: '2026-12-11T00:00:00Z',
+      updatedAt: '2026-12-11T00:00:00Z',
+      materials,
+      settings: defaultSettings(),
+      segments: [
+        makeSegment({
+          id: 'seg-1',
+          name: 'Section 1',
+          rollDeg: -2.0,
+          activeLength: 70,
+          notches: 7,
+          beta: 0.5,
+          outerTube: { od: 6.0, wall: 1.0, materialId: 'opt_pla' },
+          innerTube: { od: 3.0, wall: 1.0, materialId: 'opt_pla' },
+          cutType: 'chord',
+          firstNotchLockout: false,
+          transmission: { ...defaultTransmission(), length: 0, pattern: 'solid' },
+          customNotches: {
+            gOuter: [2.0, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0],
+            gInner: [1.1, 1.4, 1.7, 2.0, 2.3, 2.55, 2.55],
+            qDesign: -1.65,
+            notchLength: 5.0,
+            uncutLength: 5.0,
+            phiOuter: 0,
+          },
+        }),
+        makeSegment({
+          id: 'seg-2',
+          name: 'Section 2',
+          rollDeg: 75.5,
+          activeLength: 70,
+          notches: 7,
+          beta: 0.5,
+          outerTube: { od: 6.0, wall: 1.0, materialId: 'opt_pla' },
+          innerTube: { od: 3.0, wall: 1.0, materialId: 'opt_pla' },
+          cutType: 'chord',
+          firstNotchLockout: false,
+          transmission: { ...defaultTransmission(), length: 70, pattern: 'discrete' },
+          customNotches: {
+            gOuter: [1.27, 1.25, 1.22, 1.2, 1.2, 1.2, 1.2],
+            gInner: [2.18, 2.25, 2.33, 2.4, 2.47, 2.54, 2.55],
+            qDesign: -1.68,
+            notchLength: 5.0,
+            uncutLength: 5.0,
+            phiOuter: 0,
+          },
+        }),
+      ],
+    };
+
+    const project = normalizeProject(rawProject);
+    expect(project).not.toBeNull();
+    expect(project!.segments[0].customNotches?.qDesign).toBeCloseTo(-1.65, 9);
+
+    const result = designProject(project!);
+    expect(result.ok).toBe(true);
+    expect(result.errors).toEqual([]);
+    expect(result.segments[0].qDesign).toBeCloseTo(-1.65, 9);
+    expect(result.segments[0].notches[0].phiOuter).toBe(0);
+    expect(result.segments[0].notches[3].gInner).toBeCloseTo(2.0, 9);
+
+    const { request } = buildCosseratRequest(project!, result, {
+      fraction: 1,
+      gravityEnabled: false,
+      planar: false,
+    });
+    const req = request as { sections: SectionRequest[] };
+    expect(req.sections).toHaveLength(2);
+    expect(req.sections[0].roll_before_deg).toBeCloseTo(-2.0, 9);
+    expect(req.sections[1].roll_before_deg).toBeCloseTo(75.5, 9);
+    expect(req.sections[0].push_pull_mm).toBeCloseTo(-1.65, 9);
+    expect(req.sections[0].notch_depths_inner_mm[3]).toBeCloseTo(2.0, 9);
+
+    const wasmBytes = fs.readFileSync('src/wasm/pkg/cppr_cosserat_wasm_bg.wasm');
+    await initWasm({ module_or_path: wasmBytes });
+    const raw = JSON.parse(solve_chain(JSON.stringify(request))) as {
+      converged: boolean;
+      tip: [number, number, number];
+    };
+    expect(raw.converged).toBe(true);
+    expect(raw.tip[0]).toBeGreaterThan(5.0);
   });
 });
