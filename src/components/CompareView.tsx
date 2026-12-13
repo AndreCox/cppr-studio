@@ -39,7 +39,7 @@ interface ModelRow {
 
 const COLORS: Record<ModelId, string> = {
   target: '#94a3b8',
-  analytic: '#2563eb',
+  analytic: '#005eb8',
   planar: '#059669',
   three: '#d97706',
 };

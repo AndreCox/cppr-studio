@@ -17,6 +17,8 @@ struct MaterialInput {
     youngs_modulus_pa: f64,
     poisson_ratio: f64,
     density_kg_m3: f64,
+    #[serde(default)]
+    strain_limit: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -73,10 +75,32 @@ struct FrameOutput {
 }
 
 #[derive(Debug, Serialize)]
+struct NotchStrainOutput {
+    notch_index: usize,
+    kappa_centerline_per_m: f64,
+    kappa_outer_per_m: f64,
+    kappa_inner_per_m: f64,
+    outer_backbone: f64,
+    outer_cut: f64,
+    inner_backbone: f64,
+    inner_cut: f64,
+    max_strain: f64,
+    utilization: f64,
+}
+
+#[derive(Debug, Serialize)]
+struct SectionStrainOutput {
+    notches: Vec<NotchStrainOutput>,
+    max_strain: f64,
+    max_utilization: f64,
+}
+
+#[derive(Debug, Serialize)]
 struct SectionOutput {
     centerline: Vec<[f64; 3]>,
     leader: Vec<FrameOutput>,
     follower: Vec<FrameOutput>,
+    strain: SectionStrainOutput,
 }
 
 /// Solve a complete CPPR chain. Returns a JSON string; throws on invalid input
@@ -114,12 +138,17 @@ pub fn solve_chain(input_json: &str) -> Result<String, JsValue> {
             youngs_modulus_pa: section.material.youngs_modulus_pa,
             poisson_ratio: section.material.poisson_ratio,
             density_kg_m3: section.material.density_kg_m3,
+            strain_limit: section
+                .material
+                .strain_limit
+                .unwrap_or(Material::PLA.strain_limit),
         };
         let mut design = SectionDesign::new(config, material);
         design.inner_material = section.inner_material.as_ref().map(|inner| Material {
             youngs_modulus_pa: inner.youngs_modulus_pa,
             poisson_ratio: inner.poisson_ratio,
             density_kg_m3: inner.density_kg_m3,
+            strain_limit: inner.strain_limit.unwrap_or(Material::PLA.strain_limit),
         });
         design.cut_type = section
             .cut_type
@@ -199,6 +228,27 @@ pub fn solve_chain(input_json: &str) -> Result<String, JsValue> {
                     centroid_offset_mm: sample.centroid_offset_mm,
                 })
                 .collect(),
+            strain: SectionStrainOutput {
+                notches: section
+                    .strain
+                    .notches
+                    .iter()
+                    .map(|n| NotchStrainOutput {
+                        notch_index: n.notch_index,
+                        kappa_centerline_per_m: n.kappa_centerline_per_m,
+                        kappa_outer_per_m: n.kappa_outer_per_m,
+                        kappa_inner_per_m: n.kappa_inner_per_m,
+                        outer_backbone: n.outer_backbone,
+                        outer_cut: n.outer_cut,
+                        inner_backbone: n.inner_backbone,
+                        inner_cut: n.inner_cut,
+                        max_strain: n.max_strain,
+                        utilization: n.utilization,
+                    })
+                    .collect(),
+                max_strain: section.strain.max_strain,
+                max_utilization: section.strain.max_utilization,
+            },
         })
         .collect();
 
@@ -211,6 +261,8 @@ pub fn solve_chain(input_json: &str) -> Result<String, JsValue> {
         "message": state.diagnostics.message,
         "centerline": state.centerline,
         "tip": state.tip,
+        "max_strain": state.max_strain(),
+        "max_strain_utilization": state.max_strain_utilization(),
         "sections": sections,
     });
     serde_json::to_string(&output)

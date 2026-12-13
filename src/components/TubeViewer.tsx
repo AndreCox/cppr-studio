@@ -319,7 +319,7 @@ function TubeCanvas({ fab, cfg, tube, autoRotate, fitNonce, focusTip, onError, t
     scene.add(fill);
 
     const dark = theme === 'dark';
-    const grid = new THREE.GridHelper(600, 60, dark ? 0x2b3d59 : 0xc7d2e2, dark ? 0x17253a : 0xe2e8f0);
+    const grid = new THREE.GridHelper(600, 60, dark ? 0x2e3138 : 0xd4d7dc, dark ? 0x1d1f24 : 0xe6e8eb);
     grid.rotation.x = Math.PI / 2;
     (grid.material as THREE.Material).transparent = true;
     (grid.material as THREE.Material).opacity = 0.5;
@@ -464,7 +464,7 @@ function TubeCanvas({ fab, cfg, tube, autoRotate, fitNonce, focusTip, onError, t
       if (Array.isArray(gm)) gm.forEach((m) => m.dispose());
       else gm.dispose();
     }
-    const nextGrid = new THREE.GridHelper(600, 60, dark ? 0x2b3d59 : 0xc7d2e2, dark ? 0x17253a : 0xe2e8f0);
+    const nextGrid = new THREE.GridHelper(600, 60, dark ? 0x2e3138 : 0xd4d7dc, dark ? 0x1d1f24 : 0xe6e8eb);
     nextGrid.rotation.x = Math.PI / 2;
     (nextGrid.material as THREE.Material).transparent = true;
     (nextGrid.material as THREE.Material).opacity = 0.5;

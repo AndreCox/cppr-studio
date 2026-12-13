@@ -164,7 +164,7 @@ export function Robot3D({
     scene.add(rim);
 
     const dark = theme === 'dark';
-    const groundMat = new THREE.ShadowMaterial({ color: dark ? 0x000000 : 0x0f172a, opacity: dark ? 0.42 : 0.18 });
+    const groundMat = new THREE.ShadowMaterial({ color: dark ? 0x000000 : 0x1c1c1e, opacity: dark ? 0.42 : 0.14 });
     groundMatRef.current = groundMat;
     const ground = new THREE.Mesh(
       new THREE.CircleGeometry(340, 72),
@@ -174,7 +174,7 @@ export function Robot3D({
     ground.receiveShadow = true;
     scene.add(ground);
 
-    const grid = new THREE.GridHelper(400, 40, dark ? 0x2b3d59 : 0xb8c6d8, dark ? 0x17253a : 0xdde6f0);
+    const grid = new THREE.GridHelper(400, 40, dark ? 0x2e3138 : 0xd4d7dc, dark ? 0x1d1f24 : 0xe6e8eb);
     grid.rotation.x = Math.PI / 2;
     (grid.material as THREE.Material).transparent = true;
     (grid.material as THREE.Material).opacity = dark ? 0.5 : 0.38;
@@ -497,8 +497,8 @@ export function Robot3D({
     if (!scene) return;
     const dark = theme === 'dark';
     if (groundMatRef.current) {
-      groundMatRef.current.color.setHex(dark ? 0x000000 : 0x0f172a);
-      groundMatRef.current.opacity = dark ? 0.42 : 0.18;
+      groundMatRef.current.color.setHex(dark ? 0x000000 : 0x1c1c1e);
+      groundMatRef.current.opacity = dark ? 0.42 : 0.14;
       groundMatRef.current.needsUpdate = true;
     }
     const oldGrid = gridRef.current;
@@ -509,7 +509,7 @@ export function Robot3D({
       if (Array.isArray(gm)) gm.forEach((m) => m.dispose());
       else gm.dispose();
     }
-    const nextGrid = new THREE.GridHelper(400, 40, dark ? 0x2b3d59 : 0xb8c6d8, dark ? 0x17253a : 0xdde6f0);
+    const nextGrid = new THREE.GridHelper(400, 40, dark ? 0x2e3138 : 0xd4d7dc, dark ? 0x1d1f24 : 0xe6e8eb);
     nextGrid.rotation.x = Math.PI / 2;
     (nextGrid.material as THREE.Material).transparent = true;
     (nextGrid.material as THREE.Material).opacity = dark ? 0.5 : 0.38;

@@ -71,7 +71,7 @@ export function CrossSectionView({ cfg, res, notchIndex, onSelectNotch }: Props)
 
   const positive = notch.kappaTarget >= 0;
   const tension = '#dc2626';
-  const compression = '#2563eb';
+  const compression = '#005eb8';
   const edgeMarkers = [
     { p: backCorner, colour: positive ? tension : compression, label: 'a' },
     { p: cutCorner, colour: positive ? compression : tension, label: 'b' },
@@ -123,7 +123,7 @@ export function CrossSectionView({ cfg, res, notchIndex, onSelectNotch }: Props)
         <div className="view-note">
           <div className="legend">
             <span><span className="swatch" style={{ background: '#dc2626' }} />tension edge</span>
-            <span><span className="swatch" style={{ background: '#2563eb' }} />compression edge</span>
+            <span><span className="swatch" style={{ background: '#005eb8' }} />compression edge</span>
             <span><span className="swatch dash" style={{ color: '#e11d48' }} />neutral axis</span>
           </div>
           <div className="grow" />

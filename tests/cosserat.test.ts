@@ -162,11 +162,13 @@ describe('Cosserat bridge', () => {
       youngs_modulus_pa: nylon.E * 1e6,
       poisson_ratio: nylon.nu,
       density_kg_m3: nylon.density * 1000,
+      strain_limit: nylon.strainLimit,
     });
     expect(sec.inner_material).toEqual({
       youngs_modulus_pa: petg.E * 1e6,
       poisson_ratio: petg.nu,
       density_kg_m3: petg.density * 1000,
+      strain_limit: petg.strainLimit,
     });
   });
 

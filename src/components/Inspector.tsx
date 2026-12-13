@@ -336,7 +336,7 @@ export function Inspector({
                   </div>
                 </div>
               )}
-              <Collapsible title="Target Centerline">
+              <Collapsible title="Target Centerline" ordinal="01">
                 <SelectField
                   label="Shape Mode"
                   value={seg.shape.kind}
@@ -420,7 +420,7 @@ export function Inspector({
                 </div>
               </Collapsible>
 
-              <Collapsible title="Notch Discretization">
+              <Collapsible title="Notch Discretization" ordinal="02">
                 <div className="row2">
                   <NumberField
                     label="Notch Count N"
@@ -461,7 +461,7 @@ export function Inspector({
                 />
               </Collapsible>
 
-              <Collapsible title="Notes" defaultOpen={false}>
+              <Collapsible title="Notes" ordinal="03" defaultOpen={false}>
                 <textarea
                   className="input"
                   rows={3}
@@ -476,7 +476,7 @@ export function Inspector({
 
           {tab === 'tubes' && (
             <>
-              <Collapsible title="Tube Stock & Clearance">
+              <Collapsible title="Tube Stock & Clearance" ordinal="01">
                 <div className="row2">
                   <NumberField
                     label="Outer OD"
@@ -539,6 +539,7 @@ export function Inspector({
 
               <Collapsible
                 title="Materials"
+                ordinal="02"
                 badge={<Button size="xs" variant="ghost" onClick={onOpenMaterials}>Edit Library</Button>}
               >
                 <SelectField
@@ -564,7 +565,7 @@ export function Inspector({
                 </div>
               </Collapsible>
 
-              <Collapsible title="Proximal Extensions">
+              <Collapsible title="Proximal Extensions" ordinal="03">
                 <div className="row2">
                   <NumberField
                     label="Outer Solid Ext."
@@ -601,6 +602,7 @@ export function Inspector({
 
               <Collapsible
                 title="Tip Cross-Pin"
+                ordinal="04"
                 badge={seg.tipFeature?.enabled ? <span className="chip ok">on</span> : undefined}
               >
                 <Toggle
@@ -665,7 +667,7 @@ export function Inspector({
 
           {tab === 'tx' && (
             <>
-              <Collapsible title="Transmission Patterns">
+              <Collapsible title="Transmission Patterns" ordinal="01">
                 <div className="row2">
                   <SelectField
                     label="Outer Pattern"
@@ -806,7 +808,7 @@ export function Inspector({
                 )}
               </Collapsible>
 
-              <Collapsible title="Transmission Readout">
+              <Collapsible title="Transmission Readout" ordinal="02">
                 <div className="metric-grid">
                   <div className="metric">
                     <div className="v mono">{txOuter.meta.segments} × {txOuter.meta.levels}</div>
@@ -835,7 +837,7 @@ export function Inspector({
           {tab === 'limits' && (
             <>
               {res && (
-                <Collapsible title="Design Performance">
+                <Collapsible title="Design Performance" ordinal="01">
                   <div className="metric-grid">
                     <div className="metric">
                       <div className="v mono">{(res.rmsError * seg.activeLength).toFixed(2)} mm ({(res.rmsError * 100).toFixed(1)}%)</div>
@@ -869,7 +871,7 @@ export function Inspector({
                 </Collapsible>
               )}
 
-              <Collapsible title="Constraints & Print Bed">
+              <Collapsible title="Constraints & Print Bed" ordinal={res ? '02' : '01'}>
                 <div className="row2">
                   <NumberField
                     label="Safety Factor"
@@ -948,6 +950,7 @@ export function Inspector({
               {res && (res.errors.length > 0 || res.warnings.length > 0) && (
                 <Collapsible
                   title="Segment Diagnostics"
+                  ordinal={res ? '03' : '02'}
                   badge={
                     <span className={`chip ${res.errors.length ? 'err' : 'warn'}`}>
                       {res.errors.length + res.warnings.length}

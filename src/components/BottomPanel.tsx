@@ -144,7 +144,7 @@ function niceDomain(values: number[]) {
 }
 
 function MiniChart({
-  title, x, y, bars, xLabel, yLabel, color = '#2563eb', limit, limitLabel,
+  title, x, y, bars, xLabel, yLabel, color = '#005eb8', limit, limitLabel,
 }: {
   title: string;
   x?: number[];
@@ -211,7 +211,7 @@ function Charts({ res, cfg }: { res: SegmentResult; cfg: SegmentConfig }) {
     <div className="charts">
       <MiniChart
         title="Centreline curvature" x={curved.map((p) => p.s)} y={curved.map((p) => p.kappa * 1000)}
-        xLabel="arc length s (mm)" yLabel="κ (1/m)" color="#2563eb"
+        xLabel="arc length s (mm)" yLabel="κ (1/m)" color="#005eb8"
       />
       <MiniChart
         title="Notch strain utilisation"

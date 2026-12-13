@@ -539,9 +539,9 @@ export function Segmented<T extends string>({ value, onChange, options }: {
 /* ------------------------------------------------------------------ */
 
 export function Collapsible({
-  title, children, defaultOpen = true, badge, id,
+  title, children, defaultOpen = true, badge, ordinal, id,
 }: {
-  title: string; children: React.ReactNode; defaultOpen?: boolean; badge?: React.ReactNode; id?: string;
+  title: string; children: React.ReactNode; defaultOpen?: boolean; badge?: React.ReactNode; ordinal?: string; id?: string;
 }) {
   const [open, setOpen] = useState(defaultOpen);
   return (
@@ -551,7 +551,10 @@ export function Collapsible({
           <span className="t">{title}</span>
           {badge}
         </span>
-        <Icon name="chevronDown" className="chev" size={14} />
+        <span className="flex gap6">
+          {ordinal && <span className="suite-ordinal">{ordinal}</span>}
+          <Icon name="chevronDown" className="chev" size={14} />
+        </span>
       </button>
       {open && <div className="insp-body">{children}</div>}
     </section>

@@ -10,10 +10,30 @@ export interface CosseratFrame {
   centroidOffsetMm: number;
 }
 
+export interface CosseratNotchStrain {
+  notchIndex: number;
+  kappaCenterlinePerM: number;
+  kappaOuterPerM: number;
+  kappaInnerPerM: number;
+  outerBackbone: number;
+  outerCut: number;
+  innerBackbone: number;
+  innerCut: number;
+  maxStrain: number;
+  utilization: number;
+}
+
+export interface CosseratSectionStrain {
+  notches: CosseratNotchStrain[];
+  maxStrain: number;
+  maxUtilization: number;
+}
+
 export interface CosseratSectionResult {
   centerline: [number, number, number][];
   leader: CosseratFrame[];
   follower: CosseratFrame[];
+  strain?: CosseratSectionStrain;
   /** Initial 180° flip applied to the first sub-section when starting with negative curvature. */
   initialFlipDeg?: number;
 }
@@ -27,6 +47,8 @@ export interface CosseratResult {
   message: string | null;
   centerline: [number, number, number][];
   tip: [number, number, number];
+  maxStrain?: number;
+  maxStrainUtilization?: number;
   sections: CosseratSectionResult[];
   /** Enabled app segment ID for each entry in `sections` (repeated when a segment splits at an inflection). */
   segmentIds: string[];
@@ -58,10 +80,30 @@ interface RawFrame {
   centroid_offset_mm: number;
 }
 
+interface RawNotchStrain {
+  notch_index: number;
+  kappa_centerline_per_m: number;
+  kappa_outer_per_m: number;
+  kappa_inner_per_m: number;
+  outer_backbone: number;
+  outer_cut: number;
+  inner_backbone: number;
+  inner_cut: number;
+  max_strain: number;
+  utilization: number;
+}
+
+interface RawSectionStrain {
+  notches: RawNotchStrain[];
+  max_strain: number;
+  max_utilization: number;
+}
+
 interface RawSection {
   centerline: [number, number, number][];
   leader: RawFrame[];
   follower: RawFrame[];
+  strain?: RawSectionStrain;
 }
 
 interface RawResult {
@@ -73,6 +115,8 @@ interface RawResult {
   message: string | null;
   centerline: [number, number, number][];
   tip: [number, number, number];
+  max_strain?: number;
+  max_strain_utilization?: number;
   sections: RawSection[];
 }
 
@@ -80,6 +124,7 @@ interface MaterialPayload {
   youngs_modulus_pa: number;
   poisson_ratio: number;
   density_kg_m3: number;
+  strain_limit: number;
 }
 
 interface NotchRun {
@@ -96,6 +141,7 @@ function toMaterialPayload(material: Material): MaterialPayload {
     youngs_modulus_pa: material.E * 1e6,
     poisson_ratio: material.nu,
     density_kg_m3: material.density * 1000,
+    strain_limit: material.strainLimit,
   };
 }
 
@@ -333,13 +379,34 @@ export async function solveCosserat(
     message: raw.message,
     centerline: raw.centerline,
     tip: raw.tip,
+    maxStrain: raw.max_strain,
+    maxStrainUtilization: raw.max_strain_utilization,
     sections: raw.sections.map((section, idx) => {
       const segId = built.segmentIds[idx];
       const isFirstOfSeg = segId ? built.segmentIds.indexOf(segId) === idx : false;
+      const strain: CosseratSectionStrain | undefined = section.strain
+        ? {
+            maxStrain: section.strain.max_strain,
+            maxUtilization: section.strain.max_utilization,
+            notches: section.strain.notches.map((n) => ({
+              notchIndex: n.notch_index,
+              kappaCenterlinePerM: n.kappa_centerline_per_m,
+              kappaOuterPerM: n.kappa_outer_per_m,
+              kappaInnerPerM: n.kappa_inner_per_m,
+              outerBackbone: n.outer_backbone,
+              outerCut: n.outer_cut,
+              innerBackbone: n.inner_backbone,
+              innerCut: n.inner_cut,
+              maxStrain: n.max_strain,
+              utilization: n.utilization,
+            })),
+          }
+        : undefined;
       return {
         centerline: section.centerline,
         leader: section.leader.map(mapFrame),
         follower: section.follower.map(mapFrame),
+        strain,
         initialFlipDeg: isFirstOfSeg && segId ? built.initialFlipDeg[segId] ?? 0 : 0,
       };
     }),

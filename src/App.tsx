@@ -22,6 +22,7 @@ import { HelpModal } from './components/HelpModal';
 import { ExamplesModal } from './components/ExamplesModal';
 import { MaterialsModal } from './components/MaterialsModal';
 import { ActuationBar } from './components/ActuationBar';
+import { StatusBar } from './components/StatusBar';
 import { Icon, IconButton, useDebounced } from './components/ui';
 
 type View = 'shape' | 'robot' | 'section' | 'stiffness' | 'compare' | 'tube' | 'pattern' | 'fabricate';
@@ -552,6 +553,16 @@ export default function App() {
           )
         )}
       </div>
+
+      <StatusBar
+        projectName={project.name}
+        segmentName={selected?.name}
+        notchCount={result.segments.reduce((s, r) => s + r.notches.length, 0)}
+        peakStrainUtil={Math.max(0, ...result.segments.flatMap((r) => r.notches.map((n) => n.strainUtilisation)))}
+        errors={result.segments.reduce((s, r) => s + r.errors.length, 0)}
+        warnings={result.segments.reduce((s, r) => s + r.warnings.length, 0)}
+        onOpenDiagnostics={openDiagnostics}
+      />
 
       {helpOpen && <HelpModal onClose={() => setHelpOpen(false)} />}
       {examplesOpen && <ExamplesModal onClose={() => setExamplesOpen(false)} onLoad={(p) => loadProject(p)} />}

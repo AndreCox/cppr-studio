@@ -46,7 +46,12 @@ export function LeftPanel({
       </div>
 
       <div className="sidebar-scroll">
-        <div className="seg-list">
+        <div className="suite-card">
+          <div className="suite-card-head">
+            <span className="suite-card-title">Segments</span>
+            <span className="suite-ordinal">01</span>
+          </div>
+          <div className="seg-list">
           {project.segments.map((seg, i) => {
             const res = result.segments.find((r) => r.segmentId === seg.id);
             const isSel = seg.id === selectedId;
@@ -120,11 +125,15 @@ export function LeftPanel({
           <button type="button" className="add-seg" onClick={onAdd}>
             <Icon name="plus" className="sm" /> Add distal segment
           </button>
+          </div>
         </div>
 
-        <div className="left-section" style={{ borderTop: '1px solid var(--border)', borderBottom: 'none' }}>
-          <div className="panel-title" style={{ marginBottom: 8 }}>
-            Assembly Summary {enabledCount !== project.segments.length ? `(${enabledCount} active)` : ''}
+        <div className="suite-card">
+          <div className="suite-card-head">
+            <span className="suite-card-title">
+              Assembly Summary {enabledCount !== project.segments.length ? `(${enabledCount} active)` : ''}
+            </span>
+            <span className="suite-ordinal">02</span>
           </div>
           <div className="robot-stats">
             <Stat label="Active length" value={`${result.totalLength.toFixed(0)} mm`} />

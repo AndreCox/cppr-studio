@@ -93,11 +93,14 @@ export function TopBar({
         <div className="brand">
           <div className="brand-mark" aria-hidden="true">
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
-              <path d="M5 19C5 12 9 10 12 10s7-2 7-7" stroke="#60a5fa" strokeWidth="2.4" strokeLinecap="round" />
-              <path d="M9 19C9 14 11 13 12 13s3-1 3-5" stroke="#34d399" strokeWidth="1.6" strokeLinecap="round" />
+              <path d="M5 19C5 12 9 10 12 10s7-2 7-7" stroke="var(--accent)" strokeWidth="2.4" strokeLinecap="round" />
+              <path d="M9 19C9 14 11 13 12 13s3-1 3-5" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" />
             </svg>
           </div>
-          <span className="brand-name">CPPR Studio</span>
+          <div className="brand-text">
+            <span className="brand-name">CPPR Studio</span>
+            <span className="brand-sub">Surgical Robotics</span>
+          </div>
         </div>
 
         <div className="topbar-sep" />

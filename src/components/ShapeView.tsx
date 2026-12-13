@@ -415,7 +415,7 @@ export function ShapeView(props: Props) {
 
       <div className="view-note">
         <div className="legend">
-          <span><span className="swatch dash" style={{ color: '#2563eb' }} />target shape</span>
+          <span><span className="swatch dash" style={{ color: '#005eb8' }} />target shape</span>
           <span><span className="swatch" style={{ background: 'var(--text)' }} />model shape</span>
           {onToggleFan && <Toggle label="Actuation fan" checked={showFan} onChange={onToggleFan} />}
           {onToggleStrain && <Toggle label="Strain color" checked={colourByStrain} onChange={onToggleStrain} />}

@@ -261,7 +261,10 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
 
       <div className="fab-grid">
         <div className="fab-card">
-          <h3><Icon name="cube" /> 3D printing</h3>
+          <div className="flex" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+            <h3><Icon name="cube" /> 3D printing</h3>
+            <span className="suite-ordinal">01</span>
+          </div>
           <p>
             Print each tube horizontally with the layers running along the axis. <b>Complete tube</b> files include the transmission
             section <b>and</b> the active notch pattern; solid proximal extensions are part of the complete tube. <b>Tip-only</b>
@@ -275,7 +278,7 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
                 <svg viewBox={`0 0 ${usedW} ${usedH}`} style={{ width: '100%', height: 150, background: 'var(--canvas-bg)', border: '1px solid var(--border)', borderRadius: 7 }}>
                   {tipPlate.layout.map((l, i) => (
                     <g key={i}>
-                      <rect x={l.x} y={l.y} width={Math.max(1.2, l.width)} height={Math.max(1.2, Math.min(bedH, l.height))} fill={i % 2 ? '#bfdbfe' : '#c7d2fe'} stroke="#2563eb" strokeWidth={0.4} rx={Math.min(1, l.width / 4)} />
+                      <rect x={l.x} y={l.y} width={Math.max(1.2, l.width)} height={Math.max(1.2, Math.min(bedH, l.height))} fill={i % 2 ? '#cce0f5' : '#dbeafe'} stroke="#005eb8" strokeWidth={0.4} rx={Math.min(1, l.width / 4)} />
                     </g>
                   ))}
                   <text x={4} y={usedH - 3} fontSize={Math.max(2.5, usedW * 0.025)} fill="#94a3b8">{tipPlate.layout.length} tip parts · print-oriented · bed {bedW} × {bedH} mm</text>
@@ -369,7 +372,10 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
         </div>
 
         <div className="fab-card">
-          <h3><Icon name="zap" /> Laser cutting</h3>
+          <div className="flex" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+            <h3><Icon name="zap" /> Laser cutting</h3>
+            <span className="suite-ordinal">02</span>
+          </div>
           <p>Unrolled 1:1 pattern of every notch and transmission slot, with a cut/reference layer. Trace the rectangles through the wall.</p>
           <div className="fab-list">
             {patterns.map((p) => (
@@ -395,7 +401,10 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
         </div>
 
         <div className="fab-card">
-          <h3><Icon name="cube" /> CAD / STEP</h3>
+          <div className="flex" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+            <h3><Icon name="cube" /> CAD / STEP</h3>
+            <span className="suite-ordinal">03</span>
+          </div>
           <p>
             Export the complete tubes as a <b>detailed AP214 B-rep</b> with the actual notches, transmission slots and tip cross-pin
             holes cut into the wall. Each part is a separate solid body in millimetre units; use the STEP buttons on a complete tube
@@ -419,7 +428,10 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
         </div>
 
         <div className="fab-card">
-          <h3><Icon name="file" /> Documentation</h3>
+          <div className="flex" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
+            <h3><Icon name="file" /> Documentation</h3>
+            <span className="suite-ordinal">04</span>
+          </div>
           <p>A printable design report with the full notch schedule, strain table, shape comparison and fabrication notes.</p>
           <div className="actions">
             <Button size="sm" icon="external" onClick={() => openHtml(buildReportHtml(project, result))}>Open report</Button>

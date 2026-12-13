@@ -12,8 +12,8 @@ function stored(): Theme | null {
   }
 }
 
-function systemTheme(): Theme {
-  return window.matchMedia?.('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+function resolveInitial(): Theme {
+  return stored() ?? 'light';
 }
 
 function syncMetaThemeColor(theme: Theme) {
@@ -23,12 +23,12 @@ function syncMetaThemeColor(theme: Theme) {
     meta.name = 'theme-color';
     document.head.appendChild(meta);
   }
-  meta.content = theme === 'dark' ? '#0b101b' : '#eef1f5';
+  meta.content = theme === 'dark' ? '#18191c' : '#fafafa';
 }
 
 export function useTheme() {
   const userPicked = useRef(stored() !== null);
-  const [theme, setThemeState] = useState<Theme>(() => stored() ?? systemTheme());
+  const [theme, setThemeState] = useState<Theme>(resolveInitial);
 
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
