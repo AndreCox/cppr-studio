@@ -2,11 +2,18 @@ import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { beforeAll, describe, expect, it } from 'vitest';
-import { LASER_DEMO, PRINTED_DEMO } from '../src/core/defaults';
+import { LASER_DEMO, PRINTED_DEMO, makeSegment, newProject } from '../src/core/defaults';
 import { designProject } from '../src/core/design/robot';
 import { tubesToStep } from '../src/core/export/step';
-import { buildDetailedStep, tubeToStepInput, validateStepShape } from '../src/core/export/stepOcct';
+import {
+  buildAssemblyStepInputs,
+  buildDetailedStep,
+  sanitizeStepName,
+  tubeToStepInput,
+  validateStepShape,
+} from '../src/core/export/stepOcct';
 import { buildSegmentTubes } from '../src/core/fab/build';
+import { resolveTipFeature } from '../src/core/fab/tipFeature';
 import { sectionProps } from '../src/core/geometry/section';
 
 function stepReal(v: number): string {
@@ -218,4 +225,116 @@ describe('OpenCascade analytical B-Rep STEP export', () => {
     expect(laserInfo.valid).toBe(true);
     expect(laserInfo.solids).toBe(1);
   }, 60000);
+
+  it('sanitizes non-ASCII STEP names, clamps tip features, and aligns rolled multi-segment extensions', () => {
+    // 1. Printable 7-bit ASCII check
+    expect(sanitizeStepName('Section 1 · outer tube')).toBe('Section 1 - outer tube');
+    const asciiBytes = buildDetailedStep(
+      oc,
+      [{ name: 'Section 1 · outer tube', od: 8, id: 7.344, length: 40, cuts: [] }],
+      'ascii_name.step',
+    );
+    for (let i = 0; i < asciiBytes.length; i++) {
+      expect(asciiBytes[i]).toBeLessThanOrEqual(127);
+    }
+    const asciiText = new TextDecoder().decode(asciiBytes);
+    expect(asciiText).toContain('Section_1_-_outer_tube');
+
+    // 2. Tip feature clamping parity with resolveTipFeature
+    const tipCfg = { enabled: true, extension: 6, holeDiameter: 2, holeDistance: 0.2, angleDeg: 90 };
+    const dummyTube = { od: 8, id: 7.344, totalLength: 56, tipExtension: 6, cuts: [] };
+    const clampedInput = tubeToStepInput('Clamped_Tip', dummyTube, tipCfg);
+    const resolved = resolveTipFeature(tipCfg, { od: 8, id: 7.344 }, 50);
+    expect(clampedInput.tip?.holeZ).toBeCloseTo(resolved!.zH, 9);
+
+    // 3. Multi-segment assembly matching Section 1 (tx=0 + extensions) & Section 2 (tx=87 brickwork + roll)
+    const proj = newProject();
+    proj.name = 'Multi_Segment_Test';
+    const baseS1 = proj.segments[0];
+    const s1 = makeSegment({
+      name: 'Section 1',
+      rollDeg: -22.62,
+      activeLength: 82,
+      notches: 12,
+      outerTube: { od: 8, wall: 0.328, materialId: 'nitinol' },
+      innerTube: { od: 6.9, wall: 0.23, materialId: 'nitinol' },
+      outerExtension: 162,
+      innerExtension: 180,
+      minBackbone: 0.15,
+      minClearance: 0.05,
+      shape: { kind: 'preset', preset: 'constant', kappaMax: 0.01, waypoints: [] },
+      transmission: { ...baseS1.transmission, length: 0, pattern: 'solid' },
+      tipFeature: { enabled: true, extension: 6, holeDiameter: 2, holeDistance: 2, angleDeg: 90 },
+    });
+
+    const s2 = makeSegment({
+      name: 'Section 2',
+      rollDeg: 55.25,
+      activeLength: 63,
+      notches: 12,
+      outerTube: { od: 5.994, wall: 0.254, materialId: 'nitinol' },
+      innerTube: { od: 5.001, wall: 0.239, materialId: 'nitinol' },
+      outerExtension: 213,
+      innerExtension: 235,
+      minBackbone: 0.15,
+      minClearance: 0.05,
+      shape: { kind: 'preset', preset: 'constant', kappaMax: 0.012, waypoints: [] },
+      transmission: {
+        ...baseS1.transmission,
+        length: 12,
+        pattern: 'brickwork',
+        innerPattern: 'same',
+        kerf: 0.75,
+        pitch: 2,
+      },
+      tipFeature: { enabled: true, extension: 6, holeDiameter: 2, holeDistance: 2, angleDeg: 90 },
+    });
+
+    proj.segments = [s1, s2];
+    const res = designProject(proj);
+    expect(res.ok).toBe(true);
+
+    const rows = proj.segments.map((cfg, idx) => ({
+      cfg,
+      res: res.segments[idx],
+      full: buildSegmentTubes(cfg, res.segments[idx], { includeTransmission: true }),
+    }));
+    const asmInputs = buildAssemblyStepInputs(rows);
+    expect(asmInputs).toHaveLength(4);
+
+    // Extensions on Section 1 must be preserved even though transmission.length === 0
+    expect(asmInputs[0].length).toBeGreaterThan(200);
+    expect(asmInputs[1].length).toBeGreaterThan(218);
+
+    // Most proximal tube end starts at z = 0
+    expect(Math.min(...asmInputs.map((a) => a.zOffset ?? 0))).toBeCloseTo(0, 6);
+
+    // Within Section 1 and Section 2, outer and inner distal tips align
+    expect((asmInputs[0].zOffset ?? 0) + asmInputs[0].length).toBeCloseTo(
+      (asmInputs[1].zOffset ?? 0) + asmInputs[1].length,
+      6,
+    );
+    expect((asmInputs[2].zOffset ?? 0) + asmInputs[2].length).toBeCloseTo(
+      (asmInputs[3].zOffset ?? 0) + asmInputs[3].length,
+      6,
+    );
+
+    // Across segments, Section 2's active section starts distally past Section 1's tip
+    const s1DistalTip = (asmInputs[0].zOffset ?? 0) + asmInputs[0].length;
+    const s2ActiveStart = (asmInputs[2].zOffset ?? 0) + rows[1].full.outerActiveStart;
+    expect(s2ActiveStart).toBeCloseTo(s1DistalTip, 6);
+
+    // Cumulative roll rotation
+    expect(asmInputs[0].rollDeg).toBeCloseTo(-22.62, 6);
+    expect(asmInputs[2].rollDeg).toBeCloseTo(-22.62 + 55.25, 6);
+
+    // Build real OpenCascade assembly STEP and verify validity + 4 solids + 7-bit ASCII
+    const asmBytes = buildDetailedStep(oc, asmInputs, 'multi_segment_assembly.step');
+    for (let i = 0; i < asmBytes.length; i++) {
+      expect(asmBytes[i]).toBeLessThanOrEqual(127);
+    }
+    const asmInfo = readStepVolumeAndValidity(oc, asmBytes);
+    expect(asmInfo.valid).toBe(true);
+    expect(asmInfo.solids).toBe(4);
+  }, 90000);
 });

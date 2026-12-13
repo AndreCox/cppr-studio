@@ -1,8 +1,8 @@
 import { useMemo, useState } from 'react';
 import type { Project, RobotResult, SegmentConfig, SegmentResult } from '../core/types';
-import { buildAssemblyStl, buildSegmentTubes, type SegmentFab } from '../core/fab/build';
+import { buildAssemblyStl, buildSegmentTubes, type SegmentFab, type TubeBuild } from '../core/fab/build';
 import { meshToStlBinary } from '../core/fab/tubeMesh';
-import { tubeToStepInput, type StepTip, type StepTubeInput } from '../core/export/stepOcct';
+import { buildAssemblyStepInputs, tubeToStepInput, type StepTubeInput } from '../core/export/stepOcct';
 import { exportDetailedStep } from '../lib/stepExport';
 import { effectiveTransmissionPattern, transmissionDesign } from '../core/fab/transmission';
 import { buildLaserPatterns, patternToDxf, patternToSvg } from '../core/fab/patterns';
@@ -32,7 +32,12 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
       const res = result.segments.find((r) => r.segmentId === cfg.id);
       if (!res || !res.designState) continue;
       const active = buildSegmentTubes(cfg, res, { includeTransmission: false });
-      const full = cfg.transmission.length > 0 ? buildSegmentTubes(cfg, res, { includeTransmission: true }) : active;
+      const hasFullExtras =
+        cfg.transmission.length > 0 ||
+        (cfg.outerExtension ?? 0) > 0 ||
+        (cfg.innerExtension ?? 0) > 0 ||
+        Boolean(cfg.transmission.coupler?.enabled && cfg.transmission.coupler.length > 0);
+      const full = hasFullExtras ? buildSegmentTubes(cfg, res, { includeTransmission: true }) : active;
       out.push({ cfg, res, active, full });
     }
     return out;
@@ -91,29 +96,10 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
   const [stepProgress, setStepProgress] = useState<{ stage: string; done: number; total: number } | null>(null);
   const [stepError, setStepError] = useState<string | null>(null);
 
-  const stepTip = (row: Row): StepTip | undefined => {
-    const tip = row.cfg.tipFeature;
-    if (!tip?.enabled) return undefined;
-    return { holeDiameter: tip.holeDiameter, holeDistance: tip.holeDistance, angleDeg: tip.angleDeg };
-  };
+  const stepTube = (row: Row, tube: TubeBuild, zOffset = 0, rollDeg = 0): StepTubeInput =>
+    tubeToStepInput(tube.label, tube, row.cfg.tipFeature, zOffset, rollDeg);
 
-  const stepTube = (
-    row: Row,
-    tube: { label: string; od: number; id: number; totalLength: number; cuts: unknown },
-    zOffset = 0,
-  ): StepTubeInput =>
-    tubeToStepInput(tube.label, tube as Parameters<typeof tubeToStepInput>[1], stepTip(row), zOffset);
-
-  const stepParts = (): StepTubeInput[] => {
-    const maxLen = Math.max(
-      0,
-      ...rows.flatMap((row) => [row.full.outer.totalLength, row.full.inner.totalLength]),
-    );
-    return rows.flatMap((row) => [
-      stepTube(row, row.full.outer, maxLen - row.full.outer.totalLength),
-      stepTube(row, row.full.inner, maxLen - row.full.inner.totalLength),
-    ]);
-  };
+  const stepParts = (): StepTubeInput[] => buildAssemblyStepInputs(rows);
 
   const downloadStep = async (row: Row, which: 'outer' | 'inner', full = true) => {
     if (busy) return;
@@ -259,6 +245,21 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
         </div>
       )}
 
+      {stepProgress && (
+        <div className="callout info" style={{ maxWidth: 1120, marginBottom: 14, display: 'flex', alignItems: 'center', gap: 10 }}>
+          <span className="spinner" />
+          <span>
+            <b>Preparing CAD STEP…</b> {stepProgress.stage}
+            {stepProgress.total > 1 ? ` (${Math.min(stepProgress.done, stepProgress.total)}/${stepProgress.total})` : ''}
+          </span>
+        </div>
+      )}
+      {stepError && (
+        <div className="callout err" style={{ maxWidth: 1120, marginBottom: 14 }}>
+          <b>STEP export failed.</b> {stepError}
+        </div>
+      )}
+
       <div className="fab-grid">
         <div className="fab-card">
           <div className="flex" style={{ justifyContent: 'space-between', alignItems: 'center' }}>
@@ -332,10 +333,10 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
                       Complete tube<br /><span style={{ fontSize: 9 }}>+ transmission{ r.cfg.innerExtension > 0 ? ' + handle' : ''}</span>
                     </span>
                     <div className="flex gap4">
-                      <Button size="xs" variant="primary" onClick={() => downloadStl(r, 'outer', true)}>Outer STL</Button>
-                      <Button size="xs" variant="primary" onClick={() => downloadStl(r, 'inner', true)}>Inner STL</Button>
-                      <Button size="xs" variant="ghost" onClick={() => void downloadStep(r, 'outer', true)}>Outer STEP</Button>
-                      <Button size="xs" variant="ghost" onClick={() => void downloadStep(r, 'inner', true)}>Inner STEP</Button>
+                      <Button size="xs" variant="primary" disabled={disabled} onClick={() => downloadStl(r, 'outer', true)}>Outer STL</Button>
+                      <Button size="xs" variant="primary" disabled={disabled} onClick={() => downloadStl(r, 'inner', true)}>Inner STL</Button>
+                      <Button size="xs" variant="ghost" disabled={disabled || busy} onClick={() => void downloadStep(r, 'outer', true)}>Outer STEP</Button>
+                      <Button size="xs" variant="ghost" disabled={disabled || busy} onClick={() => void downloadStep(r, 'inner', true)}>Inner STEP</Button>
                     </div>
                   </div>
                   <div className="flex gap4" style={{ justifyContent: 'space-between' }}>
@@ -343,10 +344,10 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
                       Tip only<br /><span style={{ fontSize: 9 }}>no transmission</span>
                     </span>
                     <div className="flex gap4">
-                      <Button size="xs" onClick={() => downloadStl(r, 'outer', false)}>Outer STL</Button>
-                      <Button size="xs" onClick={() => downloadStl(r, 'inner', false)}>Inner STL</Button>
-                      <Button size="xs" variant="ghost" onClick={() => void downloadStep(r, 'outer', false)}>Outer STEP</Button>
-                      <Button size="xs" variant="ghost" onClick={() => void downloadStep(r, 'inner', false)}>Inner STEP</Button>
+                      <Button size="xs" disabled={disabled} onClick={() => downloadStl(r, 'outer', false)}>Outer STL</Button>
+                      <Button size="xs" disabled={disabled} onClick={() => downloadStl(r, 'inner', false)}>Inner STL</Button>
+                      <Button size="xs" variant="ghost" disabled={disabled || busy} onClick={() => void downloadStep(r, 'outer', false)}>Outer STEP</Button>
+                      <Button size="xs" variant="ghost" disabled={disabled || busy} onClick={() => void downloadStep(r, 'inner', false)}>Inner STEP</Button>
                     </div>
                   </div>
                   {nSlots > 0 && minFeature < 0.4 && (
@@ -411,15 +412,8 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
             for a single-part file, or export all parts as one multibody file.
           </p>
           <div className="actions">
-            <Button size="sm" icon="download" onClick={() => void downloadAssemblyStep()} disabled={busy}>{busy ? 'Preparing…' : 'All parts STEP'}</Button>
+            <Button size="sm" icon="download" onClick={() => void downloadAssemblyStep()} disabled={disabled || busy}>{busy ? 'Preparing…' : 'All parts STEP'}</Button>
           </div>
-          {stepProgress && (
-            <div className="solver-status pending" style={{ marginTop: 4 }}>
-              <span className="solver-dot" />
-              <span>{stepProgress.stage}{stepProgress.total > 1 ? ` · ${Math.min(stepProgress.done, stepProgress.total)}/${stepProgress.total}` : '…'}</span>
-            </div>
-          )}
-          {stepError && <div className="callout err" style={{ marginTop: 4, fontSize: 10.5 }}>{stepError}</div>}
           <div className="meta">
             The STEP export runs OpenCascade (WebAssembly) and includes the real boolean-cut notch/slot geometry. The first export
             loads the CAD kernel (about 63 MB); later exports use the cached kernel. This can take a few seconds for a full set of

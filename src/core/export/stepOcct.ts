@@ -1,6 +1,7 @@
+import type { SegmentFab } from '../fab/build';
 import type { MeshNotch } from '../fab/tubeMesh';
 import { resolveTipFeature } from '../fab/tipFeature';
-import type { TipFeatureConfig } from '../types';
+import type { SegmentConfig, SegmentResult, TipFeatureConfig } from '../types';
 
 export interface StepCut {
   z: number;
@@ -26,9 +27,22 @@ export interface StepTubeInput {
   tip?: StepTip;
   /** Optional axial translation in assembly coordinates, mm */
   zOffset?: number;
+  /** Optional axial rotation around the tube Z-axis, deg */
+  rollDeg?: number;
 }
 
 const TAU = Math.PI * 2;
+
+/** Sanitize part names to printable 7-bit ASCII for strict AP214 STEP parsers. */
+export function sanitizeStepName(name: string): string {
+  const ascii = name
+    .replace(/\u00b7/g, '-')
+    .replace(/[^\x20-\x7E]/g, '-')
+    .replace(/\s*-\s*/g, ' - ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return ascii || 'CPPR_Tube';
+}
 
 function makeCutTool(oc: any, tube: { od: number; id: number }, cut: StepCut): any | null {
   const Ro = tube.od / 2;
@@ -116,7 +130,7 @@ function makeTipHoleTool(oc: any, Ro: number, L: number, tip: StepTip): any | nu
   return shape;
 }
 
-function applyBatchCut(oc: any, baseShape: any, tools: any[]): any {
+function applyBatchCut(oc: any, baseShape: any, tools: any[], contextName = 'tube'): any {
   if (tools.length === 0) return baseShape;
   const args = new oc.TopTools_ListOfShape_1();
   args.Append_1(baseShape);
@@ -128,15 +142,27 @@ function applyBatchCut(oc: any, baseShape: any, tools: any[]): any {
   cutOp.SetTools(toolList);
   cutOp.Build();
 
-  let next = baseShape;
-  if (cutOp.IsDone()) {
+  const done = Boolean(cutOp.IsDone());
+  let next: any = null;
+  if (done) {
     next = cutOp.Shape();
-    baseShape.delete();
   }
   cutOp.delete();
   toolList.delete();
   args.delete();
-  return next;
+
+  if (done && next) {
+    baseShape.delete();
+    return next;
+  }
+
+  if (tools.length > 1) {
+    const mid = Math.floor(tools.length / 2);
+    const left = applyBatchCut(oc, baseShape, tools.slice(0, mid), contextName);
+    return applyBatchCut(oc, left, tools.slice(mid), contextName);
+  }
+
+  throw new Error(`OpenCascade boolean cut failed on ${contextName}.`);
 }
 
 function buildTubeSolid(
@@ -173,38 +199,74 @@ function buildTubeSolid(
   }
 
   const hasTip = !!(tube.tip && tube.tip.holeDiameter > 0);
-  const totalFeatures = tube.cuts.length + (hasTip ? 1 : 0);
+  const totalFeatures = Math.max(1, tube.cuts.length + (hasTip ? 1 : 0));
   const tools: any[] = [];
   try {
     for (let i = 0; i < tube.cuts.length; i++) {
       const tool = makeCutTool(oc, { od: tube.od, id: tube.id }, tube.cuts[i]);
       if (tool) tools.push(tool);
-      if ((i + 1) % 25 === 0 || i + 1 === tube.cuts.length) {
-        onProgress?.(Math.min(i + 1, Math.max(1, totalFeatures - 1)), Math.max(1, totalFeatures));
-      }
     }
     if (hasTip && tube.tip) {
       const holeTool = makeTipHoleTool(oc, Ro, L, tube.tip);
       if (holeTool) tools.push(holeTool);
     }
-    shape = applyBatchCut(oc, shape, tools);
-    onProgress?.(totalFeatures, Math.max(1, totalFeatures));
+    if (tools.length > 0) {
+      onProgress?.(Math.max(1, Math.floor(totalFeatures / 2)), totalFeatures);
+      shape = applyBatchCut(oc, shape, tools, tube.name);
+    }
+    onProgress?.(totalFeatures, totalFeatures);
   } finally {
     for (const t of tools) t.delete();
   }
 
-  if (tube.zOffset && Math.abs(tube.zOffset) > 1e-9) {
+  const rollRad = ((tube.rollDeg ?? 0) * Math.PI) / 180;
+  const zOffset = tube.zOffset ?? 0;
+  const hasRoll = Math.abs(rollRad) > 1e-9;
+  const hasZ = Math.abs(zOffset) > 1e-9;
+  if (hasRoll || hasZ) {
     const trsf = new oc.gp_Trsf_1();
-    const vec = new oc.gp_Vec_4(0, 0, tube.zOffset);
-    trsf.SetTranslation_1(vec);
-    const mover = new oc.BRepBuilderAPI_Transform_2(shape, trsf, true);
-    if (mover.IsDone()) {
-      const moved = mover.Shape();
-      shape.delete();
-      shape = moved;
+    if (hasRoll) {
+      const origin = new oc.gp_Pnt_3(0, 0, 0);
+      const zAxisDir = new oc.gp_Dir_4(0, 0, 1);
+      const zAxis = new oc.gp_Ax1_2(origin, zAxisDir);
+      trsf.SetRotation_1(zAxis, rollRad);
+      zAxis.delete();
+      zAxisDir.delete();
+      origin.delete();
     }
-    mover.delete();
-    vec.delete();
+    if (hasZ) {
+      const zMove = new oc.gp_Trsf_1();
+      const vec = new oc.gp_Vec_4(0, 0, zOffset);
+      zMove.SetTranslation_1(vec);
+      if (hasRoll) {
+        zMove.Multiply(trsf);
+        const combined = new oc.BRepBuilderAPI_Transform_2(shape, zMove, true);
+        if (combined.IsDone()) {
+          const moved = combined.Shape();
+          shape.delete();
+          shape = moved;
+        }
+        combined.delete();
+      } else {
+        const mover = new oc.BRepBuilderAPI_Transform_2(shape, zMove, true);
+        if (mover.IsDone()) {
+          const moved = mover.Shape();
+          shape.delete();
+          shape = moved;
+        }
+        mover.delete();
+      }
+      vec.delete();
+      zMove.delete();
+    } else {
+      const mover = new oc.BRepBuilderAPI_Transform_2(shape, trsf, true);
+      if (mover.IsDone()) {
+        const moved = mover.Shape();
+        shape.delete();
+        shape = moved;
+      }
+      mover.delete();
+    }
     trsf.delete();
   }
 
@@ -262,7 +324,7 @@ export function buildDetailedStep(
 
     for (const item of built) {
       const lbl = shapeTool.AddShape(item.shape, false, true);
-      const nameStr = new oc.TCollection_ExtendedString_2(item.name, true);
+      const nameStr = new oc.TCollection_ExtendedString_2(sanitizeStepName(item.name), true);
       oc.TDataStd_Name.Set_1(lbl, nameStr);
       nameStr.delete();
       lbl.delete();
@@ -293,6 +355,7 @@ export function tubeToStepInput(
   tube: { od: number; id: number; totalLength: number; tipExtension?: number; cuts: MeshNotch[] },
   tip?: TipFeatureConfig | StepTip,
   zOffset = 0,
+  rollDeg = 0,
 ): StepTubeInput {
   let stepTip: StepTip | undefined;
   if (tip) {
@@ -324,7 +387,45 @@ export function tubeToStepInput(
     })),
     tip: stepTip,
     zOffset,
+    rollDeg,
   };
+}
+
+/**
+ * Lay out a multi-segment assembly in cylindrical CAD coordinates:
+ * - Outer and inner tubes of each pair align at their distal tips.
+ * - Each distal segment's active section starts directly past the previous segment's tip.
+ * - Section roll (`rollDeg`) accumulates proximally -> distally around +Z.
+ * - All parts are shifted so the most proximal tube end starts at z = 0.
+ */
+export function buildAssemblyStepInputs(
+  rows: { cfg: SegmentConfig; res: SegmentResult; full: SegmentFab }[],
+): StepTubeInput[] {
+  if (rows.length === 0) return [];
+  const entries: {
+    tube: SegmentFab['outer'];
+    tip: TipFeatureConfig;
+    rawZ: number;
+    rollDeg: number;
+  }[] = [];
+
+  let zActiveStart = 0;
+  let cumRollDeg = 0;
+  let minZ = Infinity;
+
+  for (const row of rows) {
+    cumRollDeg += row.cfg.rollDeg;
+    const outerZ = zActiveStart - row.full.outerActiveStart;
+    const innerZ = zActiveStart - row.full.innerActiveStart;
+    minZ = Math.min(minZ, outerZ, innerZ);
+    entries.push(
+      { tube: row.full.outer, tip: row.cfg.tipFeature, rawZ: outerZ, rollDeg: cumRollDeg },
+      { tube: row.full.inner, tip: row.cfg.tipFeature, rawZ: innerZ, rollDeg: cumRollDeg },
+    );
+    zActiveStart += row.res.activeTubeLength + row.full.outer.tipExtension;
+  }
+
+  return entries.map((e) => tubeToStepInput(e.tube.label, e.tube, e.tip, e.rawZ - minZ, e.rollDeg));
 }
 
 export { TAU };
