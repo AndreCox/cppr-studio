@@ -6,7 +6,11 @@ import {
   DEFAULT_RT1000_OPTIONS,
   exactHoleCurve,
   fitArcChain,
+  orderCuts,
+  travelStats,
+  tubeMachineCuts,
   tubeToRt1000Gcode,
+  type MachineCut,
   type Pt,
 } from '../src/core/export/gcodeRt1000';
 import type { Project } from '../src/core/types';
@@ -156,9 +160,11 @@ describe('Preco RT1000 / AcuNav II program format', () => {
     const lines = p.gcode.split('\r\n');
     const i = lines.indexOf('(360 deg Parting Ring)');
     expect(i).toBeGreaterThan(0);
-    expect(lines[i + 1]).toBe(`G0 X${outer.length.toFixed(4)} Y0.0000`);
+    const g0 = lines[i + 1].match(/^G0 X(\S+) Y(\S+)$/)!;
+    expect(g0[1]).toBe(outer.length.toFixed(4));
+    const y0 = Number(g0[2]);
     const g1 = lines.slice(i).find((l) => l.startsWith('G1 '))!;
-    expect(g1).toBe(`G1 X${outer.length.toFixed(4)} Y${(2 * Math.PI * outer.radius + 0.35).toFixed(4)}`);
+    expect(g1).toBe(`G1 X${outer.length.toFixed(4)} Y${(y0 + 2 * Math.PI * outer.radius + 0.35).toFixed(4)}`);
   });
 
   it('flags chord-notch designs as not laser-equivalent', () => {
@@ -271,4 +277,81 @@ describe('transmission slots', () => {
     expect(pat.regions.filter((r) => r.kind === 'transmission').length).toBeGreaterThanOrEqual(slots.length);
     for (const s of slots) expect(s.moves.length).toBe(5);
   });
+});
+
+describe('cut ordering', () => {
+  it('cuts the same windows with far less rotation and keeps Y within about a turn', () => {
+    const p = PRINTED_DEMO();
+    const idx = p.segments.findIndex((s) => s.transmission.pattern !== 'solid');
+    const pat = patternsFor(p, idx).find((q) => q.cuts.some((c) => c.kind === 'transmission'))!;
+    const circ = pat.circumference;
+    const { cuts } = tubeMachineCuts(pat, { ...DEFAULT_RT1000_OPTIONS, kerf: 0.1 });
+    // baseline: the old X-then-Y order with every cut wrapped into one turn
+    const wrapCut = (c: MachineCut): MachineCut => {
+      const dy = Math.round(c.start.y / circ) * circ;
+      return { ...c, start: { x: c.start.x, y: c.start.y - dy }, moves: c.moves.map((m) => (m.kind === 'arc' ? { ...m, y: m.y - dy, cy: m.cy - dy } : { ...m, y: m.y - dy })) };
+    };
+    const minX = (c: MachineCut) => Math.min(c.start.x, ...c.moves.map((m) => m.x));
+    const naive = cuts.map(wrapCut).sort((a, b) => (Math.abs(minX(a) - minX(b)) > 1e-6 ? minX(a) - minX(b) : a.start.y - b.start.y));
+    const before = travelStats(naive);
+    const after = travelStats(cuts);
+    expect(after.pierces).toBe(before.pierces);
+    expect(after.cutLength).toBeCloseTo(before.cutLength, 6);
+    expect(after.rapidY).toBeLessThan(0.75 * before.rapidY);
+    // same set of windows, up to whole turns around the tube
+    const sig = (c: MachineCut) => {
+      const w = wrapCut(c);
+      return [w.start.x, ((w.start.y % circ) + circ) % circ, ...w.moves.map((m) => m.x)].map((v) => v.toFixed(3)).join(',');
+    };
+    expect(cuts.map(sig).sort()).toEqual(naive.map(sig).sort());
+    // cuts still go from the tip outward, and Y never drifts far
+    for (let i = 1; i < cuts.length; i++) expect(minX(cuts[i])).toBeGreaterThanOrEqual(minX(cuts[i - 1]) - 1e-6);
+    const ys = cuts.flatMap((c) => [c.start.y, ...c.moves.map((m) => m.y)]);
+    expect(Math.max(...ys.map(Math.abs))).toBeLessThan(2.5 * circ);
+  });
+
+  it('orderCuts keeps an already-ordered single row', () => {
+    const mk = (y: number): MachineCut => ({ label: '', kind: 'transmission', start: { x: 1, y }, moves: [{ kind: 'line', x: 1, y: y + 1 }] });
+    const out = orderCuts([mk(0), mk(5), mk(10)], 40);
+    expect(out.map((c) => c.start.y)).toEqual([0, 5, 10]);
+  });
+});
+
+describe('X never backtracks between cuts (tube holder clearance)', () => {
+  const projects: [string, Project][] = [
+    ['laser demo + pin', laserWithPin(1.75)],
+    ['printed demo', PRINTED_DEMO()],
+  ];
+  for (const [name, project] of projects) {
+    it(`${name}: rapids only move forward in X; within a cut X goes back by at most that window's own length`, () => {
+      const result = designProject(project);
+      for (const seg of project.segments) {
+        const res = result.segments.find((s) => s.segmentId === seg.id);
+        if (!res) continue;
+        for (const pat of buildLaserPatterns(seg, res, true)) {
+          for (const xOrigin of ['tip', 'proximal'] as const) {
+            const prog = tubeToRt1000Gcode(pat, { xOrigin, partingCut: true });
+            let x = 0;
+            let cutStartX = 0;
+            let cutMaxX = 0;
+            for (const l of prog.gcode.split('\r\n')) {
+              const m = l.match(/^G([0-3]) X(-?[\d.]+)/);
+              if (!m) continue;
+              const nx = Number(m[2]);
+              if (m[1] === '0') {
+                expect(nx).toBeGreaterThanOrEqual(x - 1e-3);
+                cutStartX = nx;
+                cutMaxX = nx;
+              } else {
+                cutMaxX = Math.max(cutMaxX, nx);
+                expect(nx).toBeGreaterThanOrEqual(cutStartX - 1e-3);
+              }
+              x = nx;
+            }
+            expect(cutMaxX).toBeGreaterThan(0);
+          }
+        }
+      }
+    });
+  }
 });

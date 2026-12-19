@@ -90,7 +90,17 @@ export interface Rt1000Program {
   gcode: string;
   cuts: MachineCut[];
   warnings: string[];
-  stats: { cuts: number; arcs: number; lines: number; holeArcCounts: number[] };
+  stats: {
+    cuts: number;
+    arcs: number;
+    lines: number;
+    holeArcCounts: number[];
+    /** laser-on path length, mm */
+    cutLength: number;
+    /** rapid travel along X and around the tube (arc length), mm */
+    rapidX: number;
+    rapidY: number;
+  };
 }
 
 /* ------------------------------------------------------------------ */
@@ -293,7 +303,109 @@ function rectCut(
   };
 }
 
-/** Machine cuts for one tube, ordered along X then around Y. */
+const cutMinX = (cut: MachineCut) => Math.min(cut.start.x, ...cut.moves.map((m) => m.x));
+const cutEnd = (cut: MachineCut): Pt => {
+  const m = cut.moves[cut.moves.length - 1];
+  return m ? { x: m.x, y: m.y } : cut.start;
+};
+
+/** The same cut moved by `dy` around the tube (a whole number of turns leaves the part unchanged). */
+function shiftCutY(cut: MachineCut, dy: number): MachineCut {
+  if (dy === 0) return cut;
+  return {
+    ...cut,
+    start: { x: cut.start.x, y: cut.start.y + dy },
+    moves: cut.moves.map((m) => (m.kind === 'arc' ? { ...m, y: m.y + dy, cy: m.cy + dy } : { ...m, y: m.y + dy })),
+  };
+}
+
+/**
+ * Order cuts to keep rotary travel short without changing any geometry.
+ *
+ * Cuts are taken row by row from the tip (rows = cuts that start at the same
+ * axial position, e.g. one level of transmission slots). Within a row, the
+ * cuts are visited around the tube in whichever direction and from whichever
+ * cut gives the least rotation from the current position, so the row is
+ * covered in less than one turn. Y is never unwound between rows: each cut is
+ * moved by whole turns (±2πR, the same place on the tube) to sit next to the
+ * previous one, which cylindrical interpolation (G07.1) allows.
+ */
+export function orderCuts(cuts: MachineCut[], circ: number): MachineCut[] {
+  const rows = new Map<number, MachineCut[]>();
+  for (const c of cuts) {
+    const key = Math.round(cutMinX(c) * 1000);
+    const row = rows.get(key);
+    if (row) row.push(c);
+    else rows.set(key, [c]);
+  }
+  const keys = [...rows.keys()].sort((a, b) => a - b);
+  const wrap = (y: number) => ((y % circ) + circ) % circ;
+  const out: MachineCut[] = [];
+  let curY = 0;
+  for (const key of keys) {
+    const row = rows.get(key)!;
+    // cyclic order of the row's cuts around the tube, by start angle
+    const ring = row.map((c) => ({ c, a: wrap(c.start.y) })).sort((p, q) => p.a - q.a);
+    const n = ring.length;
+    let best: { cost: number; seq: number[] } | null = null;
+    for (let s = 0; s < n; s++) {
+      for (const dir of [1, -1]) {
+        const seq: number[] = [];
+        for (let k = 0; k < n; k++) seq.push((s + dir * k + n * k) % n);
+        // rotation to reach the first cut (shortest way), then around the ring in `dir`
+        const d0 = ring[seq[0]].a - wrap(curY);
+        const first = d0 - circ * Math.round(d0 / circ);
+        let cost = Math.abs(first);
+        let end = curY + first;
+        for (let k = 1; k < n; k++) {
+          const step = (((dir * (ring[seq[k]].a - ring[seq[k - 1]].a)) % circ) + circ) % circ;
+          cost += step;
+          end += dir * step;
+        }
+        // Keep Y within about one turn of zero: drifting further would only have to be unwound later.
+        cost += Math.max(0, Math.abs(end) - circ);
+        if (!best || cost < best.cost - 1e-9) best = { cost, seq };
+      }
+    }
+    for (const idx of best!.seq) {
+      const c = ring[idx].c;
+      const turns = Math.round((curY - c.start.y) / circ);
+      const placed = shiftCutY(c, turns * circ);
+      out.push(placed);
+      curY = cutEnd(placed).y;
+    }
+  }
+  return out;
+}
+
+/** Rapid and cutting travel of a program, mm (for comparing toolpaths). */
+export function travelStats(cuts: MachineCut[]): { pierces: number; cutLength: number; rapidX: number; rapidY: number } {
+  let pos: Pt = { x: 0, y: 0 };
+  let cutLength = 0;
+  let rapidX = 0;
+  let rapidY = 0;
+  for (const c of cuts) {
+    rapidX += Math.abs(c.start.x - pos.x);
+    rapidY += Math.abs(c.start.y - pos.y);
+    let cur = c.start;
+    for (const m of c.moves) {
+      if (m.kind === 'line') {
+        cutLength += Math.hypot(m.x - cur.x, m.y - cur.y);
+      } else {
+        const r = Math.hypot(cur.x - m.cx, cur.y - m.cy);
+        let sweep = Math.atan2(m.y - m.cy, m.x - m.cx) - Math.atan2(cur.y - m.cy, cur.x - m.cx);
+        if (m.cw && sweep >= -1e-12) sweep -= 2 * Math.PI;
+        if (!m.cw && sweep <= 1e-12) sweep += 2 * Math.PI;
+        cutLength += Math.abs(sweep) * r;
+      }
+      cur = m;
+    }
+    pos = cur;
+  }
+  return { pierces: cuts.length, cutLength, rapidX, rapidY };
+}
+
+/** Machine cuts for one tube, ordered from the tip with short rotary moves. */
 export function tubeMachineCuts(pattern: TubePattern, opts: Rt1000Options): { cuts: MachineCut[]; warnings: string[] } {
   const R = pattern.radius;
   const circ = pattern.circumference;
@@ -326,19 +438,20 @@ export function tubeMachineCuts(pattern: TubePattern, opts: Rt1000Options): { cu
     if (out.cut) cuts.push(out.cut);
   }
 
-  const minX = (cut: MachineCut) => Math.min(cut.start.x, ...cut.moves.map((m) => m.x));
-  cuts.sort((a, b) => {
-    const dx = minX(a) - minX(b);
-    return Math.abs(dx) > 1e-6 ? dx : a.start.y - b.start.y;
-  });
+  const ordered = orderCuts(cuts, circ);
+  cuts.splice(0, cuts.length, ...ordered);
 
   if (opts.partingCut) {
-    const xp = opts.xOrigin === 'tip' ? L : 0;
+    // Always at the far end (X = tube length), after every other cut: X only ever increases, so
+    // the tube never backs into the holder. With X0 at the proximal end this parts off the tip end.
+    const xp = L;
+    // start where the rotary already is (any angle works for a full ring)
+    const y0 = cuts.length ? round4(cutEnd(cuts[cuts.length - 1]).y) : 0;
     cuts.push({
       label: '360 deg Parting Ring',
       kind: 'parting',
-      start: { x: xp, y: 0 },
-      moves: [{ kind: 'line', x: xp, y: circ + Math.max(0, opts.partingOverlap) }],
+      start: { x: xp, y: y0 },
+      moves: [{ kind: 'line', x: xp, y: y0 + circ + Math.max(0, opts.partingOverlap) }],
     });
   }
   return { cuts, warnings };
@@ -425,6 +538,6 @@ export function tubeToRt1000Gcode(
     gcode: out.join('\r\n') + '\r\n',
     cuts,
     warnings,
-    stats: { cuts: cuts.length, arcs, lines, holeArcCounts },
+    stats: { cuts: cuts.length, arcs, lines, holeArcCounts, ...(({ cutLength, rapidX, rapidY }) => ({ cutLength, rapidX, rapidY }))(travelStats(cuts)) },
   };
 }

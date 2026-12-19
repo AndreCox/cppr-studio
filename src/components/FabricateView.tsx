@@ -68,7 +68,8 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
     const prog = gcodeFor(p);
     downloadText(gcodeName(p), prog.gcode, 'text/plain');
     onToast?.(
-      `${p.label}: ${prog.stats.cuts} cuts, ${prog.stats.arcs} arcs${prog.warnings.length ? ` · ${prog.warnings.length} warning(s)` : ''}`,
+      `${p.label}: ${prog.stats.cuts} pierces, ${(prog.stats.cutLength / 1000).toFixed(2)} m cut, ` +
+        `${(prog.stats.rapidY / 1000).toFixed(2)} m rotary rapids${prog.warnings.length ? ` · ${prog.warnings.length} warning(s)` : ''}`,
       prog.warnings.length ? 'err' : 'ok',
     );
   };
