@@ -40,6 +40,7 @@ export interface PatternMeta {
   gap: number;
   achievableCurvature: number;
   requiredCurvature: number;
+  /** separate laser cuts: whole windows (not seam-split pieces) plus pin holes */
   cutCount: number;
   segments?: number;
   levels?: number;
@@ -134,7 +135,7 @@ function transmissionRegions(
       gap: m.gap,
       achievableCurvature: m.achievableCurvature,
       requiredCurvature: m.requiredCurvature,
-      cutCount: regions.length,
+      cutCount: cuts.length,
       segments: m.segments,
       levels: m.levels,
       slotsPerRev: m.slotsPerRev,
@@ -235,7 +236,7 @@ export function buildLaserPatterns(cfg: SegmentConfig, res: SegmentResult, inclu
       regions: all,
       cuts: [...tr.cuts, ...notchCuts].sort((a, b) => a.z0 - b.z0),
       holes,
-      meta: { ...tr.meta, cutCount: tr.meta.cutCount + regions.length + holes.length },
+      meta: { ...tr.meta, cutCount: tr.cuts.length + notchCuts.length + holes.length },
       notes,
     });
   }
@@ -284,6 +285,15 @@ export function layoutPatterns(patterns: TubePattern[], opts: { margin?: number;
     headerHeight,
     gap,
   };
+}
+
+/**
+ * Number of separate laser cuts (pierces) for a tube: whole notch/slot windows
+ * plus pin holes. `regions` can hold two pieces for one window that crosses
+ * the u = 0 / 360° seam, so it is not a cut count.
+ */
+export function patternCutCount(pattern: TubePattern): number {
+  return pattern.cuts.length + pattern.holes.length;
 }
 
 export function regionPath(region: CutRegion): string {

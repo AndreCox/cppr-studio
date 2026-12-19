@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { LASER_DEMO, PRINTED_DEMO } from '../src/core/defaults';
 import { designProject } from '../src/core/design/robot';
-import { buildLaserPatterns, type TubePattern } from '../src/core/fab/patterns';
+import { buildLaserPatterns, patternCutCount, type TubePattern } from '../src/core/fab/patterns';
 import {
   DEFAULT_RT1000_OPTIONS,
   exactHoleCurve,
@@ -354,4 +354,20 @@ describe('X never backtracks between cuts (tube holder clearance)', () => {
       }
     });
   }
+});
+
+describe('displayed cut count', () => {
+  it('matches the G-code pierces even when windows cross the 0°/360° seam', () => {
+    const p = PRINTED_DEMO();
+    p.segments.forEach((_seg, i) => {
+      for (const pat of patternsFor(p, i)) {
+        const prog = tubeToRt1000Gcode(pat, {});
+        expect(patternCutCount(pat)).toBe(prog.stats.cuts);
+        expect(pat.meta.cutCount).toBe(prog.stats.cuts);
+      }
+    });
+    // the outer-tube notches straddle the seam, so the drawn outlines outnumber the cuts
+    const outer = patternsFor(p, 0)[0];
+    expect(outer.regions.length).toBeGreaterThan(outer.cuts.length);
+  });
 });

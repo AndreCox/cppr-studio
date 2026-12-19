@@ -3,6 +3,7 @@ import type { SegmentConfig, SegmentResult } from '../core/types';
 import {
   buildLaserPatterns,
   layoutPatterns,
+  patternCutCount,
   patternToDxf,
   patternToSvg,
   unrolledHolePolygons,
@@ -111,7 +112,7 @@ export function PatternView({ cfg, res, onToast }: Props) {
           <span>Full length</span>
         </label>
         <div className="grow" />
-        <span className="tiny faint pattern-count">{pattern.regions.length} cuts · {pattern.length.toFixed(0)} mm long</span>
+        <span className="tiny faint pattern-count">{patternCutCount(pattern)} cuts · {pattern.length.toFixed(0)} mm long</span>
         <Button size="sm" icon="download" onClick={handleExportSvg}>SVG</Button>
         <Button size="sm" icon="download" onClick={handleExportDxf}>DXF</Button>
       </div>
@@ -167,7 +168,7 @@ export function PatternView({ cfg, res, onToast }: Props) {
         </svg>
       </div>
       <div style={{ flex: '0 0 auto', borderTop: '1px solid var(--border)', background: 'var(--card)', padding: '10px 14px', display: 'flex', gap: 22, flexWrap: 'wrap', alignItems: 'center', fontSize: 11 }}>
-        <span className="flex gap6"><Icon name="ruler" className="sm" /> <b>{pattern.regions.length}</b> cut outlines{pattern.holes.length > 0 ? ` · ${pattern.holes.length} pin holes` : ''}{!fullLength && pattern.regions.length !== pattern.regions.filter((r) => r.kind === 'notch').length ? ` (${pattern.regions.length - pattern.regions.filter((r) => r.kind === 'notch').length} transmission hidden in this crop)` : ''}</span>
+        <span className="flex gap6"><Icon name="ruler" className="sm" /> <b>{patternCutCount(pattern)}</b> cuts{pattern.holes.length > 0 ? ` (incl. ${pattern.holes.length} pin holes)` : ''}{!fullLength && pattern.cuts.some((c) => c.kind === 'transmission') ? ` (${pattern.cuts.filter((c) => c.kind === 'transmission').length} transmission slots outside this crop)` : ''}</span>
         <span className="muted">
           transmission: <b>{cfg.transmission.pattern}</b>
           {meta.segments ? ` · ${meta.segments} segments` : ''}

@@ -5,7 +5,7 @@ import { meshToStlBinary } from '../core/fab/tubeMesh';
 import { buildAssemblyStepInputs, tubeToStepInput, type StepTubeInput } from '../core/export/stepOcct';
 import { exportDetailedStep } from '../lib/stepExport';
 import { effectiveTransmissionPattern, transmissionDesign } from '../core/fab/transmission';
-import { buildLaserPatterns, patternToDxf, patternToSvg, type TubePattern } from '../core/fab/patterns';
+import { buildLaserPatterns, patternCutCount, patternToDxf, patternToSvg, type TubePattern } from '../core/fab/patterns';
 import { tubeToRt1000Gcode } from '../core/export/gcodeRt1000';
 import { useLaserGcodeSettings } from '../state/useLaserGcodeSettings';
 import { buildReportHtml, designJson, notchesCsv } from '../core/export/report';
@@ -261,7 +261,7 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
           <Chip tone={result.ok ? 'ok' : 'err'} icon={result.ok ? 'check' : 'error'}>{result.ok ? 'Design complete' : `${result.errors.length} blocking issue${result.errors.length === 1 ? '' : 's'}`}</Chip>
           <Chip tone="gray" icon="cube">{rows.length} tube pair{rows.length === 1 ? '' : 's'}</Chip>
           <Chip tone="gray" icon="layers">{rows.length * 4} STLs · STEP · 2 plates</Chip>
-          <Chip tone="gray" icon="zap">{patterns.reduce((a, p) => a + p.regions.length + p.holes.length, 0)} laser cuts</Chip>
+          <Chip tone="gray" icon="zap">{patterns.reduce((a, p) => a + patternCutCount(p), 0)} laser cuts</Chip>
         </div>
       </div>
 
@@ -409,7 +409,7 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
               <div className="fab-item" key={p.key}>
                 <div className="grow" style={{ minWidth: 0 }}>
                   <div className="fab-item-title">{p.label}</div>
-                  <div className="faint tiny">⌀{(p.radius * 2).toFixed(2)} mm · {p.regions.length + p.holes.length} cuts · {p.length.toFixed(0)} mm</div>
+                  <div className="faint tiny">⌀{(p.radius * 2).toFixed(2)} mm · {patternCutCount(p)} cuts · {p.length.toFixed(0)} mm</div>
                 </div>
                 <div className="flex gap4">
                   <Button size="xs" onClick={() => downloadText(`${slug}_${p.tube}_${slugify(p.label)}.svg`, patternToSvg([p], project.name, p.label), 'image/svg+xml')}>SVG</Button>
