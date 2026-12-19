@@ -921,15 +921,15 @@ export function Inspector({
                     <div className="l">Inter-segment gap</div>
                   </div>
                   <div className="metric" title={`Effective EI ≈ ${txStiff.EI.toFixed(0)} N·mm² (solid ${txStiff.EI0.toFixed(0)} N·mm²)`}>
-                    <div className="v mono">{(txStiff.eiStar * 100).toFixed(2)}%</div>
+                    <div className="v mono">{txStiff.invalid ? '—' : `${(txStiff.eiStar * 100).toFixed(2)}%`}</div>
                     <div className="l">Bending EI* ({txPrimaryTube})</div>
                   </div>
                   <div className="metric" title={`Effective AE ≈ ${(txStiff.AE / 1000).toFixed(2)} kN (${txStiff.decouplingRatio.toFixed(2)}× EI*)`}>
-                    <div className="v mono">{(txStiff.aeStar * 100).toFixed(2)}%</div>
+                    <div className="v mono">{txStiff.invalid ? '—' : `${(txStiff.aeStar * 100).toFixed(2)}%`}</div>
                     <div className="l">Axial AE* ({txStiff.decouplingRatio.toFixed(1)}×)</div>
                   </div>
                   <div className="metric" title={`Effective GJ ≈ ${txStiff.GJ.toFixed(0)} N·mm²`}>
-                    <div className="v mono">{(txStiff.gjStar * 100).toFixed(1)}%</div>
+                    <div className="v mono">{txStiff.invalid ? '—' : `${(txStiff.gjStar * 100).toFixed(1)}%`}</div>
                     <div className="l">Torsion GJ*</div>
                   </div>
                   <div
@@ -951,11 +951,17 @@ export function Inspector({
                               : undefined,
                       }}
                     >
-                      {(txStiff.peakStrain * 100).toFixed(2)}%
+                      {txStiff.invalid ? '—' : `${(txStiff.peakStrain * 100).toFixed(2)}%`}
                     </div>
                     <div className="l">Bend strain</div>
                   </div>
                 </div>
+                {txStiff.invalid && (
+                  <div className="help-text" style={{ marginTop: 8, color: 'var(--error)' }}>
+                    These pattern parameters do not produce a valid geometry (the posts leave no room for bridges).
+                    Reduce the post angle α or the slots per revolution.
+                  </div>
+                )}
                 {txOuter.notes.length > 0 && (
                   <div className="help-text" style={{ marginTop: 8 }}>{txOuter.notes.join(' · ')}</div>
                 )}

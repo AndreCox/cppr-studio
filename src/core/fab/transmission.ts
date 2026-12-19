@@ -213,7 +213,9 @@ export function transmissionDesign(
 
   const rowShift = slotAngle - betaAdj;
   const slotStep = slotAngle + bridgeAngle;
-  const riffle = (tr.riffleDeg || 68.75) * DEG;
+  // A riffle of 0° is a valid un-riffled, planar-preferred pattern, so only a
+  // missing/non-numeric value falls back to the default.
+  const riffle = (Number.isFinite(tr.riffleDeg) ? tr.riffleDeg : 68.75) * DEG;
   for (let s = 0; s < segments; s++) {
     const base = s * riffle + (tube === 'inner' ? Math.PI / 2 : 0);
     for (let l = 0; l < levels; l++) {
@@ -263,10 +265,14 @@ export function transmissionDesign(
         'solid rings may warp under axial push-pull loads and reduce axial stiffness.',
     );
   }
-  if (gap === 0 && achievable < tr.maxCurvature - 1e-9) {
+  if (achievable < tr.maxCurvature - 1e-9) {
     notes.push(
-      `Bending segment length Lb (${Lb.toFixed(2)} mm) limits achievable curvature to ${(achievable * 1000).toFixed(1)} 1/m, ` +
-        `below the requested ${(tr.maxCurvature * 1000).toFixed(1)} 1/m. Reduce pitch or rows/segment, or reduce the curvature requirement.`,
+      tr.gap > 0
+        ? `Bending segment length Lb (${Lb.toFixed(2)} mm) plus the ${gap.toFixed(2)} mm solid gap limits achievable curvature to ` +
+            `${(achievable * 1000).toFixed(1)} 1/m, below the requested ${(tr.maxCurvature * 1000).toFixed(1)} 1/m. ` +
+            'Shorten the gap (or set it to 0 for auto), reduce pitch or rows/segment, or reduce the curvature requirement.'
+        : `Bending segment length Lb (${Lb.toFixed(2)} mm) limits achievable curvature to ${(achievable * 1000).toFixed(1)} 1/m, ` +
+            `below the requested ${(tr.maxCurvature * 1000).toFixed(1)} 1/m. Reduce pitch or rows/segment, or reduce the curvature requirement.`,
     );
   }
 

@@ -16,16 +16,42 @@ describe('nitinol paper validation design', () => {
     const res = designSegment(cfg, materials);
     expect(res.ok).toBe(true);
     expect(res.notches.length).toBe(10);
-    // Published prototype: g_o 3.32–3.72, g_i 2.77–3.18, h 2.04–2.35
+    // Oliver-Butler et al. (T-RO 2022) Table I, notches 1–10: [h, g_o, g_i] in mm.
+    // The preset approximates the paper's S-curve rather than its exact curvature
+    // profile, so a row-by-row match within a few tenths of a millimetre is the
+    // achievable agreement; the tolerances below pin the current fidelity.
+    const tableI = [
+      [2.17, 3.63, 3.09], [2.28, 3.7, 3.16], [2.24, 3.68, 3.14], [2.2, 3.65, 3.12],
+      [2.11, 3.55, 3.01], [2.04, 3.32, 2.77], [2.16, 3.62, 3.09], [2.24, 3.68, 3.14],
+      [2.22, 3.66, 3.13], [2.35, 3.72, 3.18],
+    ];
+    const dev = { h: [] as number[], go: [] as number[], gi: [] as number[] };
+    res.notches.forEach((n, j) => {
+      const [h, go, gi] = tableI[j];
+      dev.h.push(Math.abs(n.h - h));
+      dev.go.push(Math.abs(n.gOuter - go));
+      dev.gi.push(Math.abs(n.gInner - gi));
+      // design constraint: matched inner/outer flexural rigidity
+      expect(Math.abs(n.EIOuter / n.EIInner - 1)).toBeLessThan(0.02);
+    });
+    const mean = (v: number[]) => v.reduce((a, b) => a + b, 0) / v.length;
+    // every row within 0.3 mm of the published value
+    expect(Math.max(...dev.h)).toBeLessThan(0.3);
+    expect(Math.max(...dev.go)).toBeLessThan(0.3);
+    expect(Math.max(...dev.gi)).toBeLessThan(0.3);
+    // mean deviation ≈ 0.13–0.15 mm
+    expect(mean(dev.h)).toBeLessThan(0.17);
+    expect(mean(dev.go)).toBeLessThan(0.15);
+    expect(mean(dev.gi)).toBeLessThan(0.16);
+    // the deepest notch matches the published maximum depth
     const gos = res.notches.map((n) => n.gOuter);
-    expect(Math.max(...gos)).toBeGreaterThan(3.4);
-    expect(Math.min(...gos)).toBeGreaterThan(2.9);
-    const hs = res.notches.map((n) => n.h);
-    expect(Math.min(...hs)).toBeGreaterThan(1.7);
-    expect(Math.max(...hs)).toBeLessThan(2.7);
+    expect(Math.abs(Math.max(...gos) - 3.72)).toBeLessThan(0.08);
+    // shallowest notch at the S-curve inflection (notch 6), as in the prototype
+    expect(gos.indexOf(Math.min(...gos))).toBe(5);
     expect(res.qDesign).toBeGreaterThan(0);
     expect(res.designState?.converged).toBe(true);
-    expect(res.rmsError).toBeLessThan(0.06);
+    // the exact forward model follows the target S-curve to well under 1 % of L
+    expect(res.rmsError).toBeLessThan(0.01);
     expect(res.rmsError).toBeGreaterThan(0);
   });
 

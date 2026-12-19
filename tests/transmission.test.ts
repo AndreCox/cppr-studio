@@ -254,6 +254,38 @@ describe('per-tube transmission patterns', () => {
     expect(result.warnings.join(' ')).toMatch(/distal.*solid|solid transmission/i);
   });
 
+  it('honours a riffle angle of 0° (un-riffled segments)', () => {
+    const seg = makeSegment();
+    const base = { ...seg.transmission, pattern: 'discrete' as const, length: 120 };
+    const flat = transmissionDesign({ ...seg, transmission: { ...base, riffleDeg: 0 } }, 'outer');
+    const riffled = transmissionDesign({ ...seg, transmission: { ...base, riffleDeg: 68.75 } }, 'outer');
+    expect(flat.meta.segments).toBeGreaterThan(1);
+    const anglesOf = (d: typeof flat) => {
+      const bySeg = new Map<number, Set<string>>();
+      const segLen = d.meta.segmentLength + d.meta.gap;
+      for (const c of d.cuts) {
+        const k = Math.floor((c.z0 - d.meta.leadIn + 1e-6) / segLen);
+        const a = (((c.angleCenter % (2 * Math.PI)) + 2 * Math.PI) % (2 * Math.PI)).toFixed(4);
+        if (!bySeg.has(k)) bySeg.set(k, new Set());
+        bySeg.get(k)!.add(a);
+      }
+      return [...bySeg.values()].map((v) => [...v].sort().join(','));
+    };
+    const flatSets = anglesOf(flat);
+    expect(new Set(flatSets).size).toBe(1);
+    expect(new Set(anglesOf(riffled)).size).toBeGreaterThan(1);
+  });
+
+  it('warns when a hand-entered gap limits curvature below the requirement', () => {
+    const seg = makeSegment();
+    const d = transmissionDesign(
+      { ...seg, transmission: { ...seg.transmission, pattern: 'discrete' as const, gap: 10, maxCurvature: 0.05 } },
+      'outer',
+    );
+    expect(d.meta.achievableCurvature).toBeLessThan(0.05);
+    expect(d.notes.some((n) => /solid gap limits achievable curvature/i.test(n))).toBe(true);
+  });
+
   it('checks auto gap feasibility, pitch < 1.02*kerf, axial rib minFeature, and non-4 brickwork', () => {
     const seg = makeSegment();
     const tight = {
@@ -292,6 +324,20 @@ describe('per-tube transmission patterns', () => {
 
 describe('transmission stiffness model and auto-optimizer', () => {
   const nitinol = findMaterial(MATERIALS, 'nitinol');
+
+  it('flags impossible pattern geometry as invalid instead of a solid tube', () => {
+    const seg = makeSegment();
+    const bad = {
+      ...seg,
+      transmission: { ...seg.transmission, pattern: 'discrete' as const, innerPattern: 'same' as const, separationDeg: 120, cutsPerRev: 30, overlapDeg: 10 },
+    };
+    const s = estimateTransmissionStiffness(bad, 'outer', nitinol);
+    expect(s.invalid).toBe(true);
+    expect(s.strainStatus).toBe('error');
+    expect(s.eiStar).toBe(0);
+    expect(s.aeStar).toBe(0);
+    expect(s.gjStar).toBe(0);
+  });
 
   it('reports solid baseline as 100% and locks brickwork EI* = AE*', () => {
     const solid = makeSegment({

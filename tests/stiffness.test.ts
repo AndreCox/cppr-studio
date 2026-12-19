@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { projectTipForce, tipForceUnit, tipForceVector } from '../src/core/cosserat/stiffness';
+import { coplanarPlaneRollDeg, projectTipForce, tipForceUnit, tipForceVector } from '../src/core/cosserat/stiffness';
 
 describe('tip force directions', () => {
   it('maps azimuth and elevation to a unit world vector', () => {
@@ -61,5 +61,22 @@ describe('planar tip force projection', () => {
     expect(projected.forceVector[0]).toBeCloseTo(1, 9);
     expect(projected.forceVector[1]).toBeCloseTo(Math.sqrt(3), 9);
     expect(projected.forceVector[2]).toBeCloseTo(0, 9);
+  });
+});
+
+describe('common bending plane of a segment chain', () => {
+  // Segment rolls compose relatively (robot.ts: Q · rotZ(roll)), so the chain is
+  // coplanar exactly when every roll after the first is a multiple of 180°.
+  it('uses the first roll as the plane and accepts 0°/180° relative rolls', () => {
+    expect(coplanarPlaneRollDeg([])).toBe(0);
+    expect(coplanarPlaneRollDeg([30])).toBe(30);
+    expect(coplanarPlaneRollDeg([30, 0])).toBe(30);
+    expect(coplanarPlaneRollDeg([30, 180, -180, 360])).toBe(30);
+  });
+
+  it('rejects chains whose relative rolls tilt the plane', () => {
+    // 30° then 30° more puts the second segment in the 60° plane
+    expect(coplanarPlaneRollDeg([30, 30])).toBeNull();
+    expect(coplanarPlaneRollDeg([0, 90])).toBeNull();
   });
 });

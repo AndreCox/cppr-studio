@@ -57,6 +57,12 @@ export interface TransmissionStiffness {
   ribStrainLimit: number;
   /** Status classification for UI readout based on material limits. */
   strainStatus: 'ok' | 'warn' | 'error';
+  /**
+   * True when the pattern parameters cannot produce a valid geometry (e.g. the
+   * posts leave no room for bridges). Stiffness and strain values are then
+   * meaningless and must not be shown as a result.
+   */
+  invalid: boolean;
   /** Smallest solid feature, mm */
   minFeature: number;
   /** Solid inter-segment gap, mm */
@@ -391,6 +397,7 @@ function toPublicStiffness(
     strainAllowable: g.strainAllowable,
     ribStrainLimit,
     strainStatus,
+    invalid: false,
     minFeature: ev.minFeature,
     gap: ev.gap,
     achievableCurvature: ev.achievableCurvature,
@@ -424,12 +431,13 @@ export function estimateTransmissionStiffness(
     umax,
   );
   if (!ev) {
-    // Degenerate user geometry (e.g. alpha leaves zero bridge room): fall back safely.
-    return toPublicStiffness(
+    // Degenerate user geometry (e.g. alpha leaves zero bridge room). Report it as
+    // invalid with zero effective stiffness, never as a healthy solid tube.
+    const degenerate = toPublicStiffness(
       {
-        eiStar: 1,
-        aeStar: 1,
-        gjStar: 1,
+        eiStar: 0,
+        aeStar: 0,
+        gjStar: 0,
         slotClosureCurvature: 0,
         postStrain: 0,
         ribStrain: 0,
@@ -441,6 +449,7 @@ export function estimateTransmissionStiffness(
       g,
       pattern,
     );
+    return { ...degenerate, decouplingRatio: 0, strainStatus: 'error', invalid: true };
   }
   return toPublicStiffness(ev, g, pattern);
 }

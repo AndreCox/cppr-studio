@@ -63,6 +63,25 @@ export function tipForceVector(force: TipForce): [number, number, number] {
 }
 
 /**
+ * World roll of the common bending plane of a chain of segments, or null when
+ * the segments do not share one plane.
+ *
+ * Segment rolls are relative: each one rotates about the tip axis of the
+ * previous segment (robot.ts composes `Q · rotZ(roll)`, and the Cosserat chain
+ * applies `roll_before_deg` the same way). Bending about the local Y axis keeps
+ * that axis fixed, so the whole chain stays in the first segment's plane exactly
+ * when every later segment's relative roll is a multiple of 180°.
+ */
+export function coplanarPlaneRollDeg(relativeRollsDeg: number[]): number | null {
+  if (relativeRollsDeg.length === 0) return 0;
+  const onPlane = relativeRollsDeg.slice(1).every((r) => {
+    const m = ((r % 180) + 180) % 180;
+    return m < 1e-6 || 180 - m < 1e-6;
+  });
+  return onPlane ? relativeRollsDeg[0] : null;
+}
+
+/**
  * Resolves the world-frame tip force applied to the Cosserat solver.
  *
  * In planar 2D mode the reduction only carries the base bending plane (world X–Z),
@@ -150,12 +169,7 @@ export async function solveTipStiffness(
 ): Promise<TipStiffnessResult> {
   const force = { ...opts.force, magnitude: Math.max(0, opts.force.magnitude) };
   const enabled = project.segments.filter((s) => s.enabled);
-  const singleOrCoplanarRoll =
-    enabled.length === 0
-      ? 0
-      : enabled.every((s) => Math.abs((((s.rollDeg - enabled[0].rollDeg) % 180) + 180) % 180) < 1e-6)
-        ? enabled[0].rollDeg
-        : null;
+  const singleOrCoplanarRoll = coplanarPlaneRollDeg(enabled.map((s) => s.rollDeg));
   const { forceUnit, forceVector, appliedMagnitude } = projectTipForce(
     force,
     opts.plan2d,
