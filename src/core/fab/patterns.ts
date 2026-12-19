@@ -13,6 +13,21 @@ export interface CutRegion {
   kind: 'notch' | 'transmission';
 }
 
+/**
+ * One cut window before it is split at the u = 0 / circumference seam. Machine
+ * output with cylindrical interpolation (G07.1) can cut across the seam in one
+ * pass, so it uses these instead of the seam-split `regions`.
+ */
+export interface PatternCut {
+  /** unrolled circumferential centre, mm (any value; wraps around the tube) */
+  uCenter: number;
+  /** circumferential width, mm (≤ circumference) */
+  width: number;
+  z0: number;
+  z1: number;
+  kind: CutRegion['kind'];
+}
+
 export interface PatternHole {
   /** unrolled circumferential centre, mm */
   u: number;
@@ -46,6 +61,8 @@ export interface TubePattern {
   activeStart: number;
   activeEnd: number;
   regions: CutRegion[];
+  /** The same windows as `regions`, unsplit at the seam (for G-code). */
+  cuts: PatternCut[];
   /** circular cross-pin holes (both 180° openings) */
   holes: PatternHole[];
   meta: PatternMeta;
@@ -78,10 +95,11 @@ function transmissionRegions(
   include: boolean,
   tube: 'outer' | 'inner',
   zOffset = 0,
-): { regions: CutRegion[]; meta: PatternMeta; notes: string[] } {
+): { regions: CutRegion[]; cuts: PatternCut[]; meta: PatternMeta; notes: string[] } {
   if (!include) {
     return {
       regions: [],
+      cuts: [],
       meta: {
         patternLength: 0,
         gap: 0,
@@ -98,13 +116,19 @@ function transmissionRegions(
   const design = transmissionDesign(cfg, tube);
   const circ = TAU * R;
   const regions: CutRegion[] = [];
+  const cuts: PatternCut[] = [];
   for (const c of design.cuts) {
     const halfArc = (c.angleSpan / 2) * R;
     regions.push(...wrapRegions(c.angleCenter * R, halfArc, circ, c.z0 + zOffset, c.z1 + zOffset, 'transmission'));
+    const width = Math.min(circ, Math.max(0, 2 * halfArc));
+    if (width > 1e-6) {
+      cuts.push({ uCenter: c.angleCenter * R, width, z0: c.z0 + zOffset, z1: c.z1 + zOffset, kind: 'transmission' });
+    }
   }
   const m = design.meta;
   return {
     regions,
+    cuts,
     meta: {
       patternLength: m.segments,
       gap: m.gap,
@@ -157,6 +181,7 @@ export function buildLaserPatterns(cfg: SegmentConfig, res: SegmentResult, inclu
     const tipResolved = resolveTipFeature(cfg.tipFeature, geom, total);
     const tipExtension = tipResolved ? tipResolved.extension : 0;
     const regions: CutRegion[] = [];
+    const notchCuts: PatternCut[] = [];
     res.notches.forEach((n, i) => {
       if (t.g(i) <= 1e-6) return;
       const sec = sectionProps(geom, cfg.cutType, t.g(i));
@@ -165,6 +190,8 @@ export function buildLaserPatterns(cfg: SegmentConfig, res: SegmentResult, inclu
       const z0 = activeStart + n.zCenter - n.h / 2;
       const z1 = z0 + n.h;
       regions.push(...wrapRegions((cutAngle * R), halfArc, circ, z0, z1, 'notch'));
+      const width = Math.min(circ, Math.max(0, 2 * halfArc));
+      if (width > 1e-6) notchCuts.push({ uCenter: cutAngle * R, width, z0, z1, kind: 'notch' });
     });
     const tr = transmissionRegions(cfg, R, includeTransmission, t.tube, extension);
     const notes = [...tr.notes];
@@ -206,6 +233,7 @@ export function buildLaserPatterns(cfg: SegmentConfig, res: SegmentResult, inclu
       activeStart,
       activeEnd: total,
       regions: all,
+      cuts: [...tr.cuts, ...notchCuts].sort((a, b) => a.z0 - b.z0),
       holes,
       meta: { ...tr.meta, cutCount: tr.meta.cutCount + regions.length + holes.length },
       notes,

@@ -5,9 +5,11 @@ import { meshToStlBinary } from '../core/fab/tubeMesh';
 import { buildAssemblyStepInputs, tubeToStepInput, type StepTubeInput } from '../core/export/stepOcct';
 import { exportDetailedStep } from '../lib/stepExport';
 import { effectiveTransmissionPattern, transmissionDesign } from '../core/fab/transmission';
-import { buildLaserPatterns, patternToDxf, patternToSvg } from '../core/fab/patterns';
+import { buildLaserPatterns, patternToDxf, patternToSvg, type TubePattern } from '../core/fab/patterns';
+import { tubeToRt1000Gcode } from '../core/export/gcodeRt1000';
+import { useLaserGcodeSettings } from '../state/useLaserGcodeSettings';
 import { buildReportHtml, designJson, notchesCsv } from '../core/export/report';
-import { Button, Chip, Icon } from './ui';
+import { Button, Chip, Collapsible, Icon, NumberField, SelectField, Toggle } from './ui';
 import { downloadBlob, downloadText, makeZip, slugify, type ZipEntry } from '../lib/files';
 
 interface Props {
@@ -48,6 +50,28 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
     [rows],
   );
   const slug = slugify(project.name);
+  const laser = useLaserGcodeSettings();
+  const cfgForPattern = (p: TubePattern) => rows.find((r) => p.key === `${r.cfg.id}-${p.tube}`)?.cfg;
+  const gcodeFor = (p: TubePattern) =>
+    tubeToRt1000Gcode(p, laser.settings, { projectName: project.name, cutType: cfgForPattern(p)?.cutType });
+  const gcodeName = (p: TubePattern) => `${slug}_${p.tube}_${slugify(p.label)}_RT1000.nc`;
+  const gcodeWarnings = useMemo(() => {
+    const all = new Set<string>();
+    for (const p of patterns) {
+      for (const w of tubeToRt1000Gcode(p, laser.settings, { cutType: rows.find((r) => p.key === `${r.cfg.id}-${p.tube}`)?.cfg.cutType }).warnings) {
+        all.add(w);
+      }
+    }
+    return [...all];
+  }, [patterns, rows, laser.settings]);
+  const downloadGcode = (p: TubePattern) => {
+    const prog = gcodeFor(p);
+    downloadText(gcodeName(p), prog.gcode, 'text/plain');
+    onToast?.(
+      `${p.label}: ${prog.stats.cuts} cuts, ${prog.stats.arcs} arcs${prog.warnings.length ? ` · ${prog.warnings.length} warning(s)` : ''}`,
+      prog.warnings.length ? 'err' : 'ok',
+    );
+  };
   const totalTriangles = useMemo(
     () => rows.reduce((a, r) => a
       + r.active.outer.mesh.triangles.length / 3 + r.active.inner.mesh.triangles.length / 3
@@ -200,6 +224,7 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
       if (completePlate) entries.push({ name: `stl/${slug}_complete_print_plate.stl`, content: completePlate.content });
       entries.push({ name: `laser/${slug}_patterns.svg`, content: patternToSvg(patterns, project.name, 'Unrolled notch and transmission patterns') });
       entries.push({ name: `laser/${slug}_patterns.dxf`, content: patternToDxf(patterns) });
+      for (const p of patterns) entries.push({ name: `laser/${gcodeName(p)}`, content: gcodeFor(p).gcode });
       entries.push({ name: `docs/${slug}_design_report.html`, content: buildReportHtml(project, result) });
       entries.push({ name: `docs/${slug}_notch_schedule.csv`, content: notchesCsv(project, result) });
       entries.push({ name: `${slug}_design.json`, content: designJson(project, result) });
@@ -228,7 +253,7 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
             </p>
           </div>
           <div className="flex gap6">
-            <Button variant="primary" icon="package" onClick={downloadAll} disabled={disabled || busy} title="All complete and tip tubes, both build plates, laser SVG/DXF, report, CSV and project JSON">{busy ? 'Preparing…' : 'Download everything (.zip)'}</Button>
+            <Button variant="primary" icon="package" onClick={downloadAll} disabled={disabled || busy} title="All complete and tip tubes, both build plates, laser SVG/DXF and RT1000 G-code, report, CSV and project JSON">{busy ? 'Preparing…' : 'Download everything (.zip)'}</Button>
           </div>
         </div>
         <div className="pill-row" style={{ marginTop: 10 }}>
@@ -388,6 +413,7 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
                 <div className="flex gap4">
                   <Button size="xs" onClick={() => downloadText(`${slug}_${p.tube}_${slugify(p.label)}.svg`, patternToSvg([p], project.name, p.label), 'image/svg+xml')}>SVG</Button>
                   <Button size="xs" variant="ghost" onClick={() => downloadText(`${slug}_${p.tube}_${slugify(p.label)}.dxf`, patternToDxf([p]), 'application/dxf')}>DXF</Button>
+                  <Button size="xs" variant="ghost" onClick={() => downloadGcode(p)} title="Preco RT1000 / AcuNav II G-code with fitted hole arcs">G-code</Button>
                 </div>
               </div>
             ))}
@@ -395,7 +421,53 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
           <div className="actions">
             <Button size="sm" icon="download" onClick={() => downloadText(`${slug}_patterns.svg`, patternToSvg(patterns, project.name, 'Unrolled notch and transmission patterns'), 'image/svg+xml')}>SVG (all)</Button>
             <Button size="sm" icon="download" onClick={() => downloadText(`${slug}_patterns.dxf`, patternToDxf(patterns), 'application/dxf')}>DXF (all)</Button>
+            <Button size="sm" icon="download" disabled={patterns.length === 0} onClick={() => { for (const p of patterns) downloadGcode(p); }}>G-code (all)</Button>
           </div>
+          <Collapsible title="Preco RT1000 G-code settings" defaultOpen={false}>
+            <p className="meta" style={{ marginTop: 0 }}>
+              One AcuNav II program per tube, in the same format as the rt1000-post converter: <code>G07.1A&lt;R&gt;</code> cylindrical
+              interpolation, Y as arc length on the outer surface, and the <code>M74 / G4 / L6 / M96 / L5 … M97 / M75</code> wrapper on
+              every cut. Notches and slots are cut in one piece across the seam. Cross-pin holes follow the exact unrolled hole, which is
+              stretched around the tube, as a chain of G2 arcs within the arc tolerance. These settings are saved in this browser.
+            </p>
+            <div className="row3">
+              <NumberField label="G53 X" value={laser.settings.g53X} step={0.1} precision={3} onChange={(v) => laser.update({ g53X: v })} />
+              <NumberField label="G53 Z" value={laser.settings.g53Z} step={0.1} precision={3} onChange={(v) => laser.update({ g53Z: v })} />
+              <NumberField label="G53 V" value={laser.settings.g53V} step={0.1} precision={3} onChange={(v) => laser.update({ g53V: v })} />
+            </div>
+            <div className="row3">
+              <NumberField label="Pierce dwell" unit="s" value={laser.settings.pierceDelayS} min={0} max={10} step={0.05} precision={2} onChange={(v) => laser.update({ pierceDelayS: v })} />
+              <NumberField label="Pierce L-code" value={laser.settings.pierceL} min={0} max={99} step={1} precision={0} onChange={(v) => laser.update({ pierceL: Math.round(v) })} />
+              <NumberField label="Cut L-code" value={laser.settings.cutL} min={0} max={99} step={1} precision={0} onChange={(v) => laser.update({ cutL: Math.round(v) })} />
+            </div>
+            <div className="row3">
+              <NumberField label="Kerf" unit="mm" value={laser.settings.kerf} min={0} max={1} step={0.005} precision={3} tooltip="Laser kerf width. Slots no wider than the kerf are cut as a single pass." onChange={(v) => laser.update({ kerf: v })} />
+              <NumberField label="Arc tolerance" unit="mm" value={laser.settings.arcTolerance} min={0.0005} max={0.1} step={0.001} precision={4} tooltip="Maximum deviation of the hole arcs from the exact unrolled hole." onChange={(v) => laser.update({ arcTolerance: v })} />
+              <NumberField label="Parting overlap" unit="mm" value={laser.settings.partingOverlap} min={0} max={5} step={0.05} precision={2} onChange={(v) => laser.update({ partingOverlap: v })} />
+            </div>
+            <SelectField
+              label="X origin"
+              value={laser.settings.xOrigin}
+              options={[
+                { value: 'tip', label: 'Distal tip (X0 at the tip, as in the Fusion setups)' },
+                { value: 'proximal', label: 'Proximal end' },
+              ]}
+              onChange={(v) => laser.update({ xOrigin: v as 'tip' | 'proximal' })}
+            />
+            <div className="flex gap6" style={{ flexWrap: 'wrap', marginTop: 6 }}>
+              <Toggle label="Kerf compensation (offset inward by kerf/2)" checked={laser.settings.kerfCompensation} onChange={(v) => laser.update({ kerfCompensation: v })} />
+              <Toggle label="Split full circles into two 180° arcs" checked={laser.settings.splitFullCircles} onChange={(v) => laser.update({ splitFullCircles: v })} />
+              <Toggle label="360° parting cut at the far end" checked={laser.settings.partingCut} onChange={(v) => laser.update({ partingCut: v })} />
+            </div>
+            <div className="actions">
+              <Button size="xs" variant="ghost" onClick={laser.reset}>Reset to defaults</Button>
+            </div>
+          </Collapsible>
+          {gcodeWarnings.length > 0 && (
+            <div className="callout warn" style={{ marginTop: 4, fontSize: 10.5 }}>
+              {gcodeWarnings.map((w) => <div key={w}>{w}</div>)}
+            </div>
+          )}
           <div className="callout" style={{ marginTop: 4, fontSize: 10.5 }}>
             Chord-cut designs show the outer window outline, but their flat notch floor needs a 4-axis/milling cut. Use the radial cut profile for a 3-axis laser.
           </div>
@@ -485,6 +557,8 @@ function readme(name: string, rows: Row[]): string {
     '          *_complete_print_plate.stl lays out all complete tubes (transmission + handles). Long tubes may need splitting.',
     '  step/   Analytical AP214 B-Rep STEP solids in mm (true boolean chord/radial notches, slots, and cross-pin bores).',
     '  laser/  Unrolled 1:1 SVG and DXF (AC1015) patterns. The red CUT layer includes active notches, slots, and pin holes.',
+    '          *_RT1000.nc: Preco RT1000 / AcuNav II G-code per tube (G07.1A cylindrical interpolation, Y = arc length,',
+    '          hole outlines as fitted G2 arcs). Check the G53 offsets and L-codes before running.',
     '          The pattern starts after each tube’s solid extension; align distal tips when assembling. Solid end sections are part of the complete tube.',
     '  docs/   Printable design report and the notch schedule as CSV.',
     '',
