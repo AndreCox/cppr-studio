@@ -12,7 +12,13 @@ import type { TipForce, TipStiffnessResult } from '../core/cosserat/stiffness';
 import { findMaterial } from '../core/materials';
 import { PRESET_PROFILES, compileDesiredCurve, waypointsFromCurve } from '../core/geometry/curve';
 import { tubeLengths } from '../core/design/segment';
-import { transmissionDesign } from '../core/fab/transmission';
+import { effectiveTransmissionPattern, transmissionDesign } from '../core/fab/transmission';
+import {
+  estimateTransmissionStiffness,
+  optimizeTransmission,
+  type TransmissionOptResult,
+  type TransmissionProcess,
+} from '../core/fab/transmissionOpt';
 import { StiffnessPanel } from './StiffnessPanel';
 import {
   Button,
@@ -84,6 +90,10 @@ export function Inspector({
   const [tab, setTab] = useState<Tab>('shape');
   const [nameDraft, setNameDraft] = useState(seg.name);
   const [notesDraft, setNotesDraft] = useState(seg.notes ?? '');
+  const [optProcess, setOptProcess] = useState<TransmissionProcess>('auto');
+  const [optPattern, setOptPattern] = useState<'discrete' | 'brickwork'>('discrete');
+  const [optTargetEiPct, setOptTargetEiPct] = useState<number>(0);
+  const [optReport, setOptReport] = useState<TransmissionOptResult | null>(null);
 
   useEffect(() => {
     setNameDraft(seg.name);
@@ -91,19 +101,29 @@ export function Inspector({
   }, [seg.id, seg.name, seg.notes]);
 
   useEffect(() => {
+    setOptReport(null);
+  }, [seg.id]);
+
+  useEffect(() => {
     if (view === 'section') setTab('tubes');
     else if (view === 'pattern' || view === 'tube') setTab((prev) => (prev === 'shape' ? 'tx' : prev));
   }, [view]);
 
   const set = (patch: Partial<SegmentConfig>) => onUpdateSegment((s) => ({ ...s, ...patch }));
-  const setOuter = (patch: Partial<SegmentConfig['outerTube']>) =>
+  const setOuter = (patch: Partial<SegmentConfig['outerTube']>) => {
+    setOptReport(null);
     onUpdateSegment((s) => ({ ...s, outerTube: { ...s.outerTube, ...patch } }));
-  const setInner = (patch: Partial<SegmentConfig['innerTube']>) =>
+  };
+  const setInner = (patch: Partial<SegmentConfig['innerTube']>) => {
+    setOptReport(null);
     onUpdateSegment((s) => ({ ...s, innerTube: { ...s.innerTube, ...patch } }));
+  };
   const setShape = (patch: Partial<SegmentConfig['shape']>) =>
     onUpdateSegment((s) => ({ ...s, shape: { ...s.shape, ...patch } }));
-  const setTx = (patch: Partial<SegmentConfig['transmission']>) =>
+  const setTx = (patch: Partial<SegmentConfig['transmission']>, clearReport = true) => {
+    if (clearReport) setOptReport(null);
     onUpdateSegment((s) => ({ ...s, transmission: { ...s.transmission, ...patch } }));
+  };
   const setTipPin = (patch: Partial<SegmentConfig['tipFeature']>) =>
     onUpdateSegment((s) => ({ ...s, tipFeature: { ...s.tipFeature, ...patch } }));
 
@@ -143,7 +163,28 @@ export function Inspector({
   const radialClearance = (outerId - seg.innerTube.od) / 2;
   const diamClearance = outerId - seg.innerTube.od;
   const lengthInfo = res ? tubeLengths(seg, res) : null;
-  const txOuter = transmissionDesign(seg, 'outer');
+  const outerTxPattern = effectiveTransmissionPattern(seg, 'outer');
+  const innerTxPattern = effectiveTransmissionPattern(seg, 'inner');
+  const txPrimaryTube: 'outer' | 'inner' = outerTxPattern !== 'solid' ? 'outer' : innerTxPattern !== 'solid' ? 'inner' : 'outer';
+  const txPrimaryPattern = txPrimaryTube === 'outer' ? outerTxPattern : innerTxPattern;
+  const txOuter = transmissionDesign(seg, txPrimaryTube);
+  const stiffOuter = estimateTransmissionStiffness(seg, 'outer', matOuter);
+  const stiffInner = estimateTransmissionStiffness(seg, 'inner', matInner);
+  const txStiff = txPrimaryTube === 'outer' ? stiffOuter : stiffInner;
+
+  const runTxOptimizer = () => {
+    const prevSegRes = index > 0 ? result.segments[index - 1] : undefined;
+    const prevMid = prevSegRes?.notches[Math.floor((prevSegRes.notches.length ?? 0) / 2)];
+    const hostEI = prevMid ? prevMid.EIOuter + prevMid.EIInner : null;
+    const opt = optimizeTransmission(seg, project.materials, {
+      process: optProcess,
+      pattern: optPattern,
+      targetEiStar: optTargetEiPct > 0 ? optTargetEiPct / 100 : null,
+      hostEI,
+    });
+    setOptReport(opt);
+    setTx(opt.patch, false);
+  };
 
   const midNotch = res?.notches[Math.floor((res?.notches.length ?? 0) / 2)];
   const peakStrainUtil = res && res.notches.length
@@ -667,7 +708,59 @@ export function Inspector({
 
           {tab === 'tx' && (
             <>
-              <Collapsible title="Transmission Patterns" ordinal="01">
+              <Collapsible title="Auto-Optimize (Dang et al.)" ordinal="01">
+                <div className="row2">
+                  <SelectField
+                    label="Process"
+                    value={optProcess}
+                    options={[
+                      { value: 'auto', label: 'Auto (from material)' },
+                      { value: 'laser', label: 'Laser-cut' },
+                      { value: 'fdm', label: '3D-Print FDM' },
+                      { value: 'sls', label: '3D-Print SLS/SLA' },
+                    ]}
+                    onChange={(v) => setOptProcess(v as TransmissionProcess)}
+                  />
+                  <SelectField
+                    label="Target Pattern"
+                    value={optPattern}
+                    options={[
+                      { value: 'discrete', label: 'Discrete asymmetric' },
+                      { value: 'brickwork', label: 'Brickwork slots' },
+                    ]}
+                    onChange={(v) => setOptPattern(v as 'discrete' | 'brickwork')}
+                  />
+                </div>
+                <div className="row2" style={{ alignItems: 'end' }}>
+                  <NumberField
+                    label="Max EI* (0=auto)"
+                    value={optTargetEiPct}
+                    unit="%"
+                    min={0}
+                    max={50}
+                    step={0.5}
+                    precision={1}
+                    tooltip="Maximum bending stiffness as % of the solid tube. Leave 0 to derive automatically from material modulus E, tube diameter, and any proximal host segment."
+                    onChange={setOptTargetEiPct}
+                  />
+                  <Button variant="primary" icon="sparkles" onClick={runTxOptimizer}>
+                    Optimize
+                  </Button>
+                </div>
+                {optReport && (
+                  <div
+                    className={`callout ${optReport.relaxedTarget ? 'warn' : 'info'}`}
+                    style={{ marginTop: 8 }}
+                  >
+                    <div>{optReport.summary}</div>
+                    {optReport.notes.length > 0 && (
+                      <div style={{ marginTop: 4, opacity: 0.9 }}>{optReport.notes.join(' · ')}</div>
+                    )}
+                  </div>
+                )}
+              </Collapsible>
+
+              <Collapsible title="Transmission Patterns" ordinal="02">
                 <div className="row2">
                   <SelectField
                     label="Outer Pattern"
@@ -746,18 +839,19 @@ export function Inspector({
                         min={2}
                         max={90}
                         step={2}
-                        precision={0}
-                        tooltip="Circumferential solid post half-angle / spacing."
+                        precision={1}
+                        tooltip="Angular width α of the two opposing solid axial posts 180° apart (Dang et al., Fig. 4)."
                         onChange={(v) => setTx({ separationDeg: v })}
                       />
                       <NumberField
                         label="Overlap Angle"
                         value={seg.transmission.overlapDeg}
                         unit="deg"
-                        min={0}
+                        min={txPrimaryPattern === 'brickwork' ? -20 : 0}
                         max={60}
                         step={2}
-                        precision={0}
+                        precision={1}
+                        tooltip="Row-to-row circumferential slot overlap β between staggered rows (negative = axial gap in brickwork)."
                         onChange={(v) => setTx({ overlapDeg: v })}
                       />
                     </div>
@@ -808,7 +902,7 @@ export function Inspector({
                 )}
               </Collapsible>
 
-              <Collapsible title="Transmission Readout" ordinal="02">
+              <Collapsible title="Transmission Readout" ordinal="03">
                 <div className="metric-grid">
                   <div className="metric">
                     <div className="v mono">{txOuter.meta.segments} × {txOuter.meta.levels}</div>
@@ -825,6 +919,41 @@ export function Inspector({
                   <div className="metric">
                     <div className="v mono">{txOuter.meta.gap.toFixed(2)} mm</div>
                     <div className="l">Inter-segment gap</div>
+                  </div>
+                  <div className="metric" title={`Effective EI ≈ ${txStiff.EI.toFixed(0)} N·mm² (solid ${txStiff.EI0.toFixed(0)} N·mm²)`}>
+                    <div className="v mono">{(txStiff.eiStar * 100).toFixed(2)}%</div>
+                    <div className="l">Bending EI* ({txPrimaryTube})</div>
+                  </div>
+                  <div className="metric" title={`Effective AE ≈ ${(txStiff.AE / 1000).toFixed(2)} kN (${txStiff.decouplingRatio.toFixed(2)}× EI*)`}>
+                    <div className="v mono">{(txStiff.aeStar * 100).toFixed(2)}%</div>
+                    <div className="l">Axial AE* ({txStiff.decouplingRatio.toFixed(1)}×)</div>
+                  </div>
+                  <div className="metric" title={`Effective GJ ≈ ${txStiff.GJ.toFixed(0)} N·mm²`}>
+                    <div className="v mono">{(txStiff.gjStar * 100).toFixed(1)}%</div>
+                    <div className="l">Torsion GJ*</div>
+                  </div>
+                  <div
+                    className="metric"
+                    title={
+                      txStiff.ribStrainLimit > txStiff.strainAllowable + 1e-6
+                        ? `Post ${(txStiff.postStrain * 100).toFixed(2)}% · Rib ${(txStiff.ribStrain * 100).toFixed(2)}% (linear ${(txStiff.strainAllowable * 100).toFixed(2)}%, superelastic ≤${(txStiff.ribStrainLimit * 100).toFixed(2)}% at κ = ${(seg.transmission.maxCurvature * 1000).toFixed(0)} 1/m)`
+                        : `Post ${(txStiff.postStrain * 100).toFixed(2)}% · Rib ${(txStiff.ribStrain * 100).toFixed(2)}% (limit ${(txStiff.strainAllowable * 100).toFixed(2)}% at κ = ${(seg.transmission.maxCurvature * 1000).toFixed(0)} 1/m)`
+                    }
+                  >
+                    <div
+                      className="v mono"
+                      style={{
+                        color:
+                          txStiff.strainStatus === 'error'
+                            ? 'var(--error)'
+                            : txStiff.strainStatus === 'warn'
+                              ? 'var(--warn)'
+                              : undefined,
+                      }}
+                    >
+                      {(txStiff.peakStrain * 100).toFixed(2)}%
+                    </div>
+                    <div className="l">Bend strain</div>
                   </div>
                 </div>
                 {txOuter.notes.length > 0 && (

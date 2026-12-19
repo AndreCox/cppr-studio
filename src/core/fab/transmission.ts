@@ -79,11 +79,12 @@ function tubeProps(cfg: SegmentConfig, tube: 'outer' | 'inner'): TubeGeom {
 /**
  * Transmission pattern geometry.
  *
- * Discrete asymmetric design (Dang et al., ISMR 2024): each bending segment
- * contains `levels` rows of `n` circumferential slots.  Every row leaves two
- * posts of angular width α 180° apart and (n−2) intermediate solid bridges of
- * width β.  Rows within one segment are aligned so the posts remain continuous;
- * successive segments are riffled by the golden angle.
+ * Discrete asymmetric design (Dang et al., ISMR 2024, Fig. 4): each bending
+ * segment contains `levels` staggered rows of `n` circumferential slots. Every
+ * row preserves two continuous solid posts of angular width α 180° apart while
+ * consecutive rows overlap by angle β, producing (n−1) staggered overlaps per
+ * 180° half and uncut circumferential bridges of width W = S − 2β. Successive
+ * segments are separated by solid gap g and riffled by the golden angle.
  *
  * Brickwork: staggered rows of short circumferential slots.
  */
@@ -120,8 +121,9 @@ export function transmissionDesign(
 
   if (pattern === 'brickwork') {
     const n = Math.max(2, Math.round(tr.cutsPerRev));
-    const overlapRad = clamp(tr.overlapDeg, 0, 120) * DEG;
-    const slotSpan = clamp(Math.PI / n + overlapRad, 3 * DEG, (TAU / n) * 0.95);
+    const overlapRad = clamp(tr.overlapDeg, -30, 120) * DEG;
+    const minBridge = 3 * DEG;
+    const slotSpan = clamp(Math.PI / n + overlapRad, 3 * DEG, Math.max(3 * DEG, TAU / n - minBridge));
     const rows = Math.max(0, Math.floor((T - leadIn) / pitch));
     for (let r = 0; r < rows; r++) {
       const z0 = leadIn + r * pitch;
@@ -154,7 +156,7 @@ export function transmissionDesign(
     };
   }
 
-  // Discrete asymmetric design
+  // Discrete asymmetric design (Dang et al., ISMR 2024, Fig. 4)
   const nRaw = Math.max(2, Math.round(tr.cutsPerRev));
   const n = nRaw % 2 === 0 ? nRaw : nRaw + 1;
   const levels = Math.max(2, Math.round(tr.levels));
@@ -170,26 +172,47 @@ export function transmissionDesign(
   const period = Lb + gap;
   const segments = T - leadIn + 1e-9 >= Lb ? Math.max(0, Math.floor((T - leadIn + gap + 1e-9) / period)) : 0;
   const alpha = clamp(tr.separationDeg, 1, 120) * DEG;
-  const beta = n > 2 ? clamp(tr.overlapDeg, 1, 120) * DEG : 0;
+  const beta = n > 2 ? clamp(tr.overlapDeg, 0, 120) * DEG : 0;
   const perHalf = n / 2;
   const minSlot = 3 * DEG;
-  let slotAngle = (Math.PI - alpha - (perHalf - 1) * beta) / perHalf;
+  const minBridge = 3 * DEG;
   let betaAdj = beta;
-  if (slotAngle <= minSlot) {
-    if (perHalf > 1) {
-      betaAdj = Math.max(0, (Math.PI - alpha - perHalf * minSlot) / (perHalf - 1));
-    }
-    slotAngle = Math.max(1e-3, (Math.PI - alpha - (perHalf - 1) * betaAdj) / perHalf);
-    if (slotAngle < minSlot) {
-      slotAngle = Math.max(1e-3, (Math.PI - alpha) / perHalf);
+  let slotAngle = 0;
+  let bridgeAngle = 0;
+  if (n === 2) {
+    betaAdj = 0;
+    slotAngle = Math.max(minSlot, Math.PI - alpha);
+    bridgeAngle = 0;
+  } else {
+    const betaMax = (Math.PI - alpha - n * minBridge) / (n + 1);
+    if (betaMax < 0) {
       betaAdj = 0;
+      bridgeAngle = Math.max(0, (Math.PI - alpha - n * minSlot) / n);
+      slotAngle = Math.max(1e-3, (Math.PI - alpha - n * bridgeAngle) / n);
+      notes.push(
+        'The requested separation angle α leaves too little room for bridges; overlap β was clamped to 0.0°.',
+      );
+    } else {
+      betaAdj = clamp(beta, 0, betaMax);
+      if (beta > betaMax + 1e-9) {
+        notes.push(
+          'The requested overlap angle leaves too little bridge width. Reduce α or β; β was clamped ' +
+            `to ${(betaAdj / DEG).toFixed(1)}° so circumferential bridges remain open.`,
+        );
+      }
+      slotAngle = (Math.PI - alpha + (n - 1) * betaAdj) / n;
+      bridgeAngle = slotAngle - 2 * betaAdj;
+      if (slotAngle < minSlot) {
+        slotAngle = Math.max(1e-3, (Math.PI - alpha) / n);
+        bridgeAngle = slotAngle;
+        betaAdj = 0;
+        notes.push('The requested separation angle α leaves too little slot width; overlap β was clamped to 0.0°.');
+      }
     }
-    notes.push(
-      'The requested overlap angle leaves too little slot width. Reduce α or β; β was clamped ' +
-        `to ${(betaAdj / DEG).toFixed(1)}° so the slots remain open.`,
-    );
   }
 
+  const rowShift = slotAngle - betaAdj;
+  const slotStep = slotAngle + bridgeAngle;
   const riffle = (tr.riffleDeg || 68.75) * DEG;
   for (let s = 0; s < segments; s++) {
     const base = s * riffle + (tube === 'inner' ? Math.PI / 2 : 0);
@@ -199,28 +222,45 @@ export function transmissionDesign(
       const z1 = Math.min(T, zc + k / 2);
       if (z1 - z0 < 1e-6) continue;
       for (let half = 0; half < 2; half++) {
-        const start0 = base + half * Math.PI + alpha / 2;
-        for (let i = 0; i < perHalf; i++) {
-          const start = start0 + i * (slotAngle + betaAdj);
+        if (n === 2) {
           cuts.push({
-            angleCenter: norm2pi(start + slotAngle / 2),
+            angleCenter: norm2pi(base + half * Math.PI + Math.PI / 2),
             angleSpan: slotAngle,
             z0,
             z1,
           });
+        } else {
+          const oddOff = l % 2 === 1 ? rowShift : 0;
+          const start0 = base + half * Math.PI + alpha / 2 + oddOff;
+          for (let i = 0; i < perHalf; i++) {
+            const start = start0 + i * slotStep;
+            cuts.push({
+              angleCenter: norm2pi(start + slotAngle / 2),
+              angleSpan: slotAngle,
+              z0,
+              z1,
+            });
+          }
         }
       }
     }
   }
 
   const postArc = ((R + a) / 2) * alpha;
-  const bridgeArc = perHalf > 1 ? ((R + a) / 2) * betaAdj : Infinity;
+  const bridgeArc = perHalf > 1 ? ((R + a) / 2) * Math.max(0, bridgeAngle) : Infinity;
   const minFeature = Math.min(k, axialRib, postArc, bridgeArc);
   if (minFeature < 0.35) {
     notes.push(
       `Smallest solid feature is ${minFeature.toFixed(2)} mm (kerf ${k.toFixed(2)}, rib ${axialRib.toFixed(2)}, posts ` +
         `${postArc.toFixed(2)}${perHalf > 1 ? `, bridges ${bridgeArc.toFixed(2)}` : ''}). FDM printers need ≈0.4 mm; ` +
         'increase the kerf or use a coarser pattern for printed transmissions.',
+    );
+  }
+  const od = 2 * R;
+  if (gap > 0 && gap < 0.15 * od - 1e-6) {
+    notes.push(
+      `Solid inter-segment gap (${gap.toFixed(2)} mm) is below 15% of tube OD (${(0.15 * od).toFixed(2)} mm); ` +
+        'solid rings may warp under axial push-pull loads and reduce axial stiffness.',
     );
   }
   if (gap === 0 && achievable < tr.maxCurvature - 1e-9) {
@@ -234,7 +274,7 @@ export function transmissionDesign(
     cuts,
     meta: {
       pattern, segments, levels, slotsPerRev: n,
-      slotAngleDeg: slotAngle / DEG, postDeg: alpha / DEG, bridgeDeg: betaAdj / DEG,
+      slotAngleDeg: slotAngle / DEG, postDeg: alpha / DEG, bridgeDeg: Math.max(0, bridgeAngle) / DEG,
       gap, segmentLength: Lb, kerf: k, pitch, minFeature,
       achievableCurvature: achievable, requiredCurvature: tr.maxCurvature,
       slotCount: cuts.length, leadIn,
