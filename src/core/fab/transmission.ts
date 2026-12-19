@@ -163,11 +163,12 @@ export function transmissionDesign(
   const Lb = (levels - 1) * pitch + k;
   let gap = Math.max(0, tr.gap);
   if (gap <= 0) {
-    // Eq. (1) of the transmission paper: κ_max ≈ 8c / L², L = 2(Lb + g)
+    // Dang et al., ISMR 2024, Eq. (1): u_max ≈ 8c / L², L = 2·Lb + g (worst case: same-plane
+    // bending segments recur every second segment, so the span is two segments and one gap).
     const L = tr.maxCurvature > 1e-9 ? Math.sqrt((8 * clearance) / tr.maxCurvature) : Infinity;
-    gap = Math.max(0, Number.isFinite(L) ? L / 2 - Lb : 0);
+    gap = Math.max(0, Number.isFinite(L) ? L - 2 * Lb : 0);
   }
-  const Lfull = 2 * (Lb + gap);
+  const Lfull = 2 * Lb + gap;
   const achievable = Lfull > 1e-9 ? (8 * clearance) / (Lfull * Lfull) : 0;
   const period = Lb + gap;
   const segments = T - leadIn + 1e-9 >= Lb ? Math.max(0, Math.floor((T - leadIn + gap + 1e-9) / period)) : 0;

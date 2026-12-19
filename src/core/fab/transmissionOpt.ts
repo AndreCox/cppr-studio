@@ -256,11 +256,12 @@ function evaluateCandidateStiffness(
 
   let gap = Math.max(0, gapRaw);
   if (gap <= 0) {
+    // Dang et al., ISMR 2024, Eq. (1): u_max ≈ 8c / L², L = 2·Lb + g
     const L = umax > 1e-9 ? Math.sqrt((8 * clearance) / umax) : Infinity;
-    gap = Math.max(0, Number.isFinite(L) ? L / 2 - Lb : 0);
+    gap = Math.max(0, Number.isFinite(L) ? L - 2 * Lb : 0);
   }
   const Lp = Lb + gap;
-  const Lfull = 2 * Lp;
+  const Lfull = 2 * Lb + gap;
   const achievableCurvature = Lfull > 1e-9 ? (8 * clearance) / (Lfull * Lfull) : 0;
 
   const alpha = clamp(alphaDeg, 1, 120) * DEG;
@@ -486,7 +487,9 @@ export function computeAutoTargetEiStar(
   const g = makeRawGeom(spec, mat, cfg.safetyFactor);
 
   if (hostEI != null && hostEI > 0) {
-    return clamp((0.05 * hostEI) / g.EI0, 0.003, 0.08);
+    // Each transmission tube adds ≈5 % of the host section's bending stiffness. The floor only
+    // stops near-zero targets; a soft host must not be clamped to a stiffer transmission.
+    return clamp((0.05 * hostEI) / g.EI0, 2e-4, 0.08);
   }
   if (process === 'laser') {
     return clamp(LASER_TARGET_EI / g.EI0, 0.008, 0.05);
@@ -504,6 +507,36 @@ interface SearchCandidate {
   alpha: number;
   beta: number;
   gapUsed: number;
+  /** Slots per mm of tube: cut time scales with it. */
+  slotDensity: number;
+}
+
+/**
+ * Patterns within this fraction of the best GJ* + 3·AE* score count as equivalent; among
+ * them the search keeps the one with the fewest slots per mm (laser time).
+ */
+const SLOT_SAVING_TOLERANCE = 0.1;
+
+type SearchState = {
+  bestFeas: SearchCandidate | null;
+  bestRelax: SearchCandidate | null;
+  feasible: SearchCandidate[];
+};
+
+const newSearchState = (): SearchState => ({ bestFeas: null, bestRelax: null, feasible: [] });
+
+/** Among feasible candidates, keep the sparsest one scoring within tolerance of the best. */
+function preferFewerSlots(state: SearchState): void {
+  if (!state.feasible.length) return;
+  const top = state.feasible.reduce((a, b) => (b.obj > a.obj ? b : a));
+  let pick = top;
+  for (const c of state.feasible) {
+    if (c.obj < (1 - SLOT_SAVING_TOLERANCE) * top.obj) continue;
+    if (c.slotDensity < pick.slotDensity - 1e-9 || (Math.abs(c.slotDensity - pick.slotDensity) <= 1e-9 && c.obj > pick.obj)) {
+      pick = c;
+    }
+  }
+  state.bestFeas = pick;
 }
 
 interface ProcessConfig {
@@ -541,7 +574,7 @@ function getProcessConfig(process: ResolvedProcess, minOd: number): ProcessConfi
 }
 
 function scoreAndTrack(
-  cand: Omit<SearchCandidate, 'obj' | 'maxEiStar' | 'gapUsed'>,
+  cand: Omit<SearchCandidate, 'obj' | 'maxEiStar' | 'gapUsed' | 'slotDensity'>,
   flexGeoms: RawGeom[],
   pattern: 'discrete' | 'brickwork',
   clearance: number,
@@ -552,7 +585,7 @@ function scoreAndTrack(
   requireGapMin: boolean,
   maxFlexOd: number,
   thinWalled: boolean,
-  state: { bestFeas: SearchCandidate | null; bestRelax: SearchCandidate | null },
+  state: SearchState,
 ) {
   let sumGj = 0;
   let sumAe = 0;
@@ -610,9 +643,14 @@ function scoreAndTrack(
     obj *= 0.85;
   }
 
-  const full: SearchCandidate = { ...cand, obj, maxEiStar: maxEi, gapUsed };
+  const slotDensity =
+    pattern === 'brickwork'
+      ? cand.n / Math.max(cand.h, 1e-9)
+      : (cand.levels * cand.n) / Math.max((cand.levels - 1) * cand.h + cand.k + gapUsed, 1e-9);
+  const full: SearchCandidate = { ...cand, obj, maxEiStar: maxEi, gapUsed, slotDensity };
 
   if (maxEi <= targetEiStar) {
+    state.feasible.push(full);
     if (!state.bestFeas || full.obj > state.bestFeas.obj) {
       state.bestFeas = full;
     }
@@ -636,7 +674,8 @@ function searchPattern(
 ): { chosen: SearchCandidate | null; relaxedTarget: boolean; gapRelaxed: boolean } {
   const maxFlexOd = Math.max(...flexGeoms.map((g) => g.od));
   const thinWalled = flexGeoms.some((g) => g.od / g.wall > 14);
-  const LpMax = umax > 1e-9 ? Math.sqrt((8 * clearance) / umax) / 2 : Infinity;
+  // Longest span allowed by Eq. (1), L = 2·Lb + g ≤ sqrt(8c / u_max)
+  const Lmax = umax > 1e-9 ? Math.sqrt((8 * clearance) / umax) : Infinity;
   const { minFeatureFloor, kCands, nCands, levelsCands } = processCfg;
 
   const alphaGrid = [4, 6, 8, 10, 12, 15, 18, 22, 26, 30];
@@ -644,10 +683,7 @@ function searchPattern(
   const betaBrickGrid = [-10, -5, 0, 5, 10, 15, 20, 25, 30];
 
   const runPass = (strictStrain: boolean, requireGapMin: boolean) => {
-    const state: { bestFeas: SearchCandidate | null; bestRelax: SearchCandidate | null } = {
-      bestFeas: null,
-      bestRelax: null,
-    };
+    const state = newSearchState();
 
     const levelsList = pattern === 'brickwork' ? [1] : levelsCands;
     for (const n of nCands) {
@@ -658,7 +694,8 @@ function searchPattern(
           let hMax: number;
           if (pattern === 'discrete') {
             const gapReserve = requireGapMin ? 0.15 * maxFlexOd : 0;
-            const hMaxGeom = (LpMax - gapReserve - k) / Math.max(1, levels - 1);
+            // 2·Lb + gapReserve ≤ Lmax  →  Lb = (levels − 1)·h + k ≤ (Lmax − gapReserve) / 2
+            const hMaxGeom = ((Lmax - gapReserve) / 2 - k) / Math.max(1, levels - 1);
             if (!Number.isFinite(hMaxGeom)) {
               hMax = k + Math.max(0.5, 0.15 * maxFlexOd);
             } else {
@@ -714,6 +751,7 @@ function searchPattern(
         }
       }
     }
+    preferFewerSlots(state);
     return state;
   };
 
@@ -744,9 +782,11 @@ function searchPattern(
   if (!chosen) return { chosen: null, relaxedTarget: true, gapRelaxed };
 
   // Local coordinate refinement around the winning candidate (step halving)
-  const refineState: { bestFeas: SearchCandidate | null; bestRelax: SearchCandidate | null } = {
+  // Refine the chosen pattern family only (n, levels, kerf fixed), from the chosen candidate.
+  const refineState: SearchState = {
     bestFeas: state.bestFeas,
     bestRelax: state.bestRelax,
+    feasible: state.bestFeas ? [state.bestFeas] : [],
   };
   let cur = chosen;
   let stepH = Math.max(0.02, 0.08 * cur.k);
@@ -793,6 +833,7 @@ function searchPattern(
         }
       }
     }
+    preferFewerSlots(refineState);
     cur = refineState.bestFeas ?? refineState.bestRelax ?? cur;
     stepH *= 0.5;
     stepA *= 0.5;
@@ -806,10 +847,7 @@ function searchPattern(
   const aClean = pattern === 'discrete' ? roundTo(chosen.alpha, 1) : 0;
   const bClean = pattern === 'discrete' && chosen.n === 2 ? 0 : roundTo(chosen.beta, 1);
 
-  const verifyState: { bestFeas: SearchCandidate | null; bestRelax: SearchCandidate | null } = {
-    bestFeas: null,
-    bestRelax: null,
-  };
+  const verifyState = newSearchState();
   scoreAndTrack(
     { n: chosen.n, levels: chosen.levels, k: kClean, h: hClean, alpha: aClean, beta: bClean },
     flexGeoms,

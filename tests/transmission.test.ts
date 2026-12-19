@@ -481,7 +481,39 @@ describe('transmission stiffness model and auto-optimizer', () => {
     const optSs = optimizeTransmission(ssSeg, MATERIALS);
     expect(optSs.targetEiStar).toBeLessThanOrEqual(optNit.targetEiStar);
     expect(optSs.patch.separationDeg!).toBeLessThanOrEqual(optNit.patch.separationDeg!);
-    expect(optSs.outer.postStrain).toBeLessThan(optNit.outer.postStrain);
+    // Nitinol meets its 2 % post-strain limit; a solid 3.3 mm stainless tube already strains
+    // κ·R = 3.3 % at 20 1/m (limit 0.4 %), so no pattern fits and the result must say so.
+    expect(optNit.outer.postStrain).toBeLessThanOrEqual(optNit.outer.strainAllowable);
+    expect(optSs.outer.strainStatus).toBe('error');
+    expect(optSs.notes.some((n) => /post strain .* exceeds allowable/i.test(n))).toBe(true);
+  });
+
+  it('sizes the auto gap with Eq. (1) of Dang et al.: u_max = 8c / L², L = 2·Lb + g', () => {
+    const seg = makeSegment();
+    const cfg = { ...seg, transmission: { ...seg.transmission, pattern: 'discrete' as const, gap: 0, maxCurvature: 0.02 } };
+    const { meta } = transmissionDesign(cfg, 'outer');
+    const c = (cfg.outerTube.od - 2 * cfg.outerTube.wall - cfg.innerTube.od) / 2;
+    const L = Math.sqrt((8 * c) / 0.02);
+    expect(meta.gap).toBeCloseTo(L - 2 * meta.segmentLength, 6);
+    expect(meta.achievableCurvature).toBeCloseTo(0.02, 9);
+    const est = estimateTransmissionStiffness(cfg, 'outer', findMaterial(MATERIALS, cfg.outerTube.materialId));
+    expect(est.gap).toBeCloseTo(meta.gap, 6);
+    expect(est.achievableCurvature).toBeCloseTo(0.02, 9);
+  });
+
+  it('targets ~5 % of a soft host section without clamping to a stiffer transmission', () => {
+    const seg = makeSegment({
+      outerTube: { od: 5.994, wall: 0.254, materialId: 'nitinol' },
+      innerTube: { od: 5.001, wall: 0.239, materialId: 'nitinol' },
+      transmission: { ...makeSegment().transmission, length: 87, pattern: 'discrete', maxCurvature: 0.029 },
+    });
+    const hostEI = 12000; // compliant notched host section, N·mm²
+    const opt = optimizeTransmission(seg, MATERIALS, { hostEI });
+    expect(opt.relaxedTarget).toBe(false);
+    expect((opt.outer.EI + opt.inner.EI) / hostEI).toBeLessThan(0.1);
+    expect(opt.outer.postStrain).toBeLessThanOrEqual(opt.outer.strainAllowable * 1.15);
+    const tubed = { ...seg, transmission: { ...seg.transmission, ...opt.patch } };
+    expect(transmissionDesign(tubed, 'outer').meta.slotCount).toBeLessThan(700);
   });
 
   it('auto-detects FDM for PRINTED_DEMO distal tubes and builds a watertight STL', () => {
