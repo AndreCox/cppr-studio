@@ -1253,17 +1253,34 @@ export function Inspector({
                         />
                       </div>
                       <div className="row2">
-                        <NumberField
-                          label="End Setback"
-                          value={seg.baseHole.holeDistance}
-                          unit="mm"
-                          min={0.5}
-                          max={200}
-                          step={0.5}
-                          precision={1}
-                          tooltip="Centre distance of the hole from each tube's proximal end (the gearbox end)."
-                          onChange={(v) => setBaseHole({ holeDistance: v })}
-                        />
+                        {seg.baseHole.tubes !== 'inner' && (
+                          <NumberField
+                            label="Outer Setback"
+                            value={seg.baseHole.holeDistance}
+                            unit="mm"
+                            min={0.5}
+                            max={300}
+                            step={0.5}
+                            precision={1}
+                            tooltip="Centre distance of the hole from the outer tube's proximal end (the gearbox end)."
+                            onChange={(v) => setBaseHole({ holeDistance: v })}
+                          />
+                        )}
+                        {seg.baseHole.tubes !== 'outer' && (
+                          <NumberField
+                            label="Inner Setback"
+                            value={seg.baseHole.innerHoleDistance ?? seg.baseHole.holeDistance}
+                            unit="mm"
+                            min={0.5}
+                            max={300}
+                            step={0.5}
+                            precision={1}
+                            tooltip="Centre distance of the hole from the inner tube's proximal end (the gearbox end)."
+                            onChange={(v) => setBaseHole({ innerHoleDistance: v })}
+                          />
+                        )}
+                      </div>
+                      <div className="row2">
                         <NumberField
                           label="Clocking Angle"
                           value={seg.baseHole.angleDeg}

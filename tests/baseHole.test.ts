@@ -45,7 +45,7 @@ const seg = (bh: Partial<SegmentConfig['baseHole']> = {}, tx: Partial<SegmentCon
   return {
     ...base,
     tipFeature: { ...base.tipFeature, enabled: true },
-    baseHole: { enabled: true, tubes: 'both', holeDiameter: 2, holeDistance: 5, angleDeg: 90, ...bh },
+    baseHole: { enabled: true, tubes: 'both', holeDiameter: 2, holeDistance: 5, angleDeg: 90, ...bh, innerHoleDistance: bh.innerHoleDistance ?? bh.holeDistance ?? 5 },
     transmission: {
       ...base.transmission,
       length: 40,
@@ -122,6 +122,24 @@ describe('proximal mounting cross-pin hole', () => {
     const pt = buildSegmentTubes(plain, design(plain), { includeTransmission: true });
     expect(openEdges(pt.outer.mesh)).toBe(0);
     expect(openEdges(pt.inner.mesh)).toBe(0);
+  });
+
+  it('uses separate setbacks for the outer and inner tubes', () => {
+    const cfg = seg({ holeDistance: 6, innerHoleDistance: 14 });
+    const res = design(cfg);
+    const [outer, inner] = buildLaserPatterns(cfg, res, true);
+    expect(outer.holes.filter((h) => Math.abs(h.z - 6) < 1e-9)).toHaveLength(2);
+    expect(inner.holes.filter((h) => Math.abs(h.z - 14) < 1e-9)).toHaveLength(2);
+    expect(outer.holes.some((h) => Math.abs(h.z - 14) < 1e-9)).toBe(false);
+    const tubes = buildSegmentTubes(cfg, res, { includeTransmission: true });
+    expect(tubes.outer.baseHole?.zH).toBe(6);
+    expect(tubes.inner.baseHole?.zH).toBe(14);
+    expect(openEdges(tubes.outer.mesh)).toBe(0);
+    expect(openEdges(tubes.inner.mesh)).toBe(0);
+    // files saved with a single setback keep using it for both tubes
+    const legacy = JSON.parse(JSON.stringify({ ...PRINTED_DEMO(), segments: [cfg] }));
+    delete legacy.segments[0].baseHole.innerHoleDistance;
+    expect(normalizeProject(legacy)!.segments[0].baseHole.innerHoleDistance).toBe(6);
   });
 
   it('passes the hole to the STEP export', () => {

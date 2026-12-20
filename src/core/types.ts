@@ -46,8 +46,10 @@ export interface BaseHoleConfig {
   tubes: 'outer' | 'inner' | 'both';
   /** Hole diameter, mm */
   holeDiameter: number;
-  /** Hole centre distance from each tube's proximal end, mm */
+  /** Outer tube: hole centre distance from its proximal end, mm */
   holeDistance: number;
+  /** Inner tube: hole centre distance from its proximal end, mm */
+  innerHoleDistance: number;
   /** Clocking angle of the hole around the tube, deg (same convention as the tip pin) */
   angleDeg: number;
 }

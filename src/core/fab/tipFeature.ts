@@ -371,7 +371,8 @@ export function resolveBaseHole(
   if (bh.tubes !== 'both' && bh.tubes !== tube) return null;
   const holeDiameter = clamp(bh.holeDiameter, 0.3, 8);
   const r = holeDiameter / 2;
-  const holeDistance = Math.max(r + 0.4, bh.holeDistance);
+  const setback = tube === 'inner' ? (bh.innerHoleDistance ?? bh.holeDistance) : bh.holeDistance;
+  const holeDistance = Math.max(r + 0.4, setback);
   const limit = Math.min(firstCutZ, tubeLength);
   if (holeDistance + r + 0.1 > limit) return null;
   return {

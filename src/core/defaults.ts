@@ -52,6 +52,7 @@ export const defaultBaseHole = (): BaseHoleConfig => ({
   tubes: 'both',
   holeDiameter: 2.0,
   holeDistance: 4.0,
+  innerHoleDistance: 4.0,
   angleDeg: 90,
 });
 

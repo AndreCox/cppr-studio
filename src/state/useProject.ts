@@ -22,6 +22,8 @@ function normalizeBaseHole(raw: unknown): BaseHoleConfig {
     tubes: r.tubes === 'outer' || r.tubes === 'inner' || r.tubes === 'both' ? r.tubes : d.tubes,
     holeDiameter: pos(r.holeDiameter, d.holeDiameter),
     holeDistance: pos(r.holeDistance, d.holeDistance),
+    // files saved before the inner setback existed used one setback for both tubes
+    innerHoleDistance: pos(r.innerHoleDistance, pos(r.holeDistance, d.innerHoleDistance)),
     angleDeg: typeof r.angleDeg === 'number' && Number.isFinite(r.angleDeg) ? r.angleDeg : d.angleDeg,
   };
 }
