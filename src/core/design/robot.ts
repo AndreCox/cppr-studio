@@ -1,5 +1,6 @@
 import { designSegment } from './segment';
 import { effectiveTransmissionPattern } from '../fab/transmission';
+import { buildLaserPatterns } from '../fab/patterns';
 import { solveActuation } from '../model/mechanics';
 import type {
   ActuationState,
@@ -238,6 +239,20 @@ export function designProject(project: Project): RobotResult {
         `${cfg.name}: tip cross-pin at the distal tip (+${cfg.tipFeature.extension.toFixed(0)} mm tube extension, ` +
           `Ø${cfg.tipFeature.holeDiameter.toFixed(2)} mm hole ${cfg.tipFeature.holeDistance.toFixed(1)} mm from the tip).`,
       );
+    }
+    if (cfg.baseHole?.enabled && res.errors.length === 0 && res.notches.length > 0) {
+      for (const p of buildLaserPatterns(cfg, res, true)) {
+        for (const n of p.notes) {
+          if (n.startsWith('Mounting cross-pin skipped')) warnings.push(`${cfg.name}: ${n}`);
+          else if (n.startsWith('Mounting cross-pin:')) info.push(`${cfg.name} ${p.tube} tube: ${n}`);
+        }
+      }
+      const ids = (cfg.baseHole.tubes === 'both' ? [cfg.outerTube, cfg.innerTube] : [cfg.baseHole.tubes === 'outer' ? cfg.outerTube : cfg.innerTube]).map((t) => t.od - 2 * t.wall);
+      if (cfg.baseHole.holeDiameter >= 0.9 * Math.min(...ids)) {
+        warnings.push(
+          `${cfg.name}: mounting cross-pin Ø${cfg.baseHole.holeDiameter.toFixed(2)} mm approaches the tube bore; the walls beside it get very thin.`,
+        );
+      }
     }
     const outerSolid = effectiveTransmissionPattern(cfg, 'outer') === 'solid';
     const innerSolid = effectiveTransmissionPattern(cfg, 'inner') === 'solid';

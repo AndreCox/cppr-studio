@@ -6,7 +6,12 @@ import type {
   TubeSpec,
 } from '../types';
 import { findMaterial } from '../materials';
-import { effectiveTransmissionPattern } from './transmission';
+import {
+  cardanPlaneRecurrence,
+  effectiveTransmissionPattern,
+  planeMod180,
+  resolveCornerRadius,
+} from './transmission';
 
 const TAU = Math.PI * 2;
 const DEG = Math.PI / 180;
@@ -69,21 +74,40 @@ export interface TransmissionStiffness {
   gap: number;
   /** Eq. (1) concentric-tube achievable curvature limit, 1/mm */
   achievableCurvature: number;
+  /** Planar notches only: out-of-plane bending stiffness ratio (EI* is the in-plane value). */
+  eiStiffStar?: number;
+  /** Planar notches only: Euler buckling load of the two posts (fixed-fixed), N. */
+  postBucklingLoad?: number;
+  /** Orthogonal oval only: bending stiffness ratio range over bending directions [min, max]. */
+  eiRangeStar?: [number, number];
+  /**
+   * Orthogonal oval only: length of a uniform narrowest-section hinge with the same bending
+   * compliance as the rounded hinge, mm (shorter than the kerf because of the fillets).
+   */
+  hingeEffectiveLength?: number;
 }
 
 export interface TransmissionOptOptions {
   process?: TransmissionProcess;
-  pattern?: 'discrete' | 'brickwork';
+  pattern?: 'discrete' | 'brickwork' | 'planar';
   /** Explicit max EI* target as a fraction (0..1, e.g. 0.02 = 2%). null/0 = auto. */
   targetEiStar?: number | null;
   /** Optional proximal segment bending stiffness (N·mm²) for multi-segment distal pairs. */
   hostEI?: number | null;
+  /** Planar notches: bending plane(s) of the upstream section(s) in this tube's frame, deg. */
+  planesDeg?: number[] | null;
+  /** Planar notches: smallest post width / ring the process should cut, mm (default by process). */
+  minFeature?: number | null;
+  /** Planar notches: minimum torsional stiffness ratio GJ* per tube (default 1 %). */
+  minGjStar?: number | null;
+  /** Planar notches: axial push-pull force on the transmission, N (post buckling check). */
+  axialLoad?: number | null;
 }
 
 export interface TransmissionOptResult {
   patch: Partial<TransmissionConfig>;
   process: ResolvedProcess;
-  pattern: 'discrete' | 'brickwork';
+  pattern: 'discrete' | 'brickwork' | 'planar';
   targetEiStar: number;
   relaxedTarget: boolean;
   outer: TransmissionStiffness;
@@ -361,6 +385,255 @@ function evaluateCandidateStiffness(
   };
 }
 
+interface PlanarEval extends CandidateEval {
+  eiStiffStar: number;
+  bucklingLoad: number;
+}
+
+/**
+ * Planar notch pair (two opposing windows leaving two axial posts of outer-surface width w
+ * on the neutral axis), window length Ln, station pitch p, stations cycling through
+ * nPlanes planes. Rings between windows are solid tube.
+ *
+ * - In-plane bending: the posts' second moment about the neutral axis, in series with
+ *   the rings; out-of-plane notches add their stiff-plane value.
+ * - Post strain: moment continuity gives the curvature in an aligned notch,
+ *   κ_n = κ · EI_eff / (E · I_n), and the outer post fibre sits at R·sin ψ.
+ * - Torsion: each post is a fixed-guided beam loaded circumferentially (bending + shear).
+ * - Capacity: the compression-side window edge closes after an angle Ln / R per plane
+ *   cycle, and the solid stretch between same-plane notches must fit the clearance (Eq. 1).
+ */
+function evaluatePlanar(
+  g: RawGeom,
+  windowLength: number,
+  pitchRaw: number,
+  postWidth: number,
+  planesRad: number[],
+  clearance: number,
+  umax: number,
+): PlanarEval | null {
+  const Ln = Math.max(0.05, windowLength);
+  const p = Math.max(Ln + 0.05, pitchRaw);
+  const ring = p - Ln;
+  const Ro = g.Ro;
+  const Ri = Math.max(1e-3, Ro - g.wall);
+  const psi = clamp(postWidth / (2 * Ro), 0.25 * DEG, 89 * DEG);
+  const d4 = Math.pow(Ro, 4) - Math.pow(Ri, 4);
+  const d2 = Ro * Ro - Ri * Ri;
+  const sc = Math.sin(psi) * Math.cos(psi);
+  const In = (d4 / 2) * (psi - sc);
+  const Is = (d4 / 2) * (psi + sc);
+  const An = 2 * psi * d2;
+  const I0 = (Math.PI * d4) / 4;
+  const A0 = Math.PI * d2;
+  const J0 = 2 * I0;
+  if (!(In > 0) || !(An > 0)) return null;
+  const planes = planesRad.length ? planesRad : [0];
+  const m = planes.length;
+
+  let eiSoftMax = 0;
+  let eiSoftMin = Infinity;
+  for (const bend of planes) {
+    let comp = m * (ring / I0);
+    for (const th of planes) {
+      const c = Math.cos(th - bend);
+      const sn = Math.sin(th - bend);
+      comp += Ln / (In * c * c + Is * sn * sn);
+    }
+    const ei = (g.E * m * p) / comp;
+    eiSoftMax = Math.max(eiSoftMax, ei);
+    eiSoftMin = Math.min(eiSoftMin, ei);
+  }
+  const eiStiff = (g.E * p) / (Ln / Is + ring / I0);
+  const ae = (g.E * p) / (Ln / An + ring / A0);
+  const b = g.Rm * 2 * psi;
+  const t = g.wall;
+  const Ic = (t * b * b * b) / 12;
+  const kPost = 1 / (Math.pow(Ln, 3) / (12 * g.E * Ic) + Ln / ((5 / 6) * g.G * t * b));
+  const kNotch = 2 * kPost * g.Rm * g.Rm;
+  const gj = p / (1 / kNotch + ring / (g.G * J0));
+
+  const kappaNotch = (umax * eiSoftMax) / (g.E * In);
+  const postStrain = kappaNotch * Ro * Math.sin(psi);
+  const closure = Ln / (Ro * m * p);
+  const rigid = m * p - Ln;
+  const clearanceLimit = rigid > 1e-9 ? (8 * clearance) / (rigid * rigid) : Infinity;
+  const Imin = Math.min((b * t * t * t) / 12, Ic);
+  const bucklingLoad = (2 * 4 * Math.PI * Math.PI * g.E * Imin) / (Ln * Ln);
+
+  return {
+    eiStar: clamp(eiSoftMax / g.EI0, 1e-7, 1),
+    aeStar: clamp(ae / g.AE0, 1e-7, 1),
+    gjStar: clamp(gj / g.GJ0, 1e-7, 1),
+    slotClosureCurvature: closure,
+    postStrain,
+    ribStrain: 0,
+    minFeature: Math.min(postWidth, (postWidth * Ri) / Ro, ring),
+    gap: ring,
+    achievableCurvature: Math.min(closure, clearanceLimit),
+    archSlenderness: 0,
+    eiStiffStar: clamp(eiStiff / g.EI0, 1e-7, 1),
+    bucklingLoad,
+  };
+}
+
+interface CardanEval extends CandidateEval {
+  eiMinStar: number;
+  eiMaxStar: number;
+  bucklingLoad: number;
+  effectiveLength: number;
+}
+
+/**
+ * Orthogonal oval (monolithic Cardan) rings: two opposing rounded cutouts of axial height
+ * `kerf` leave two flexure hinges of angular width `separation` 180° apart; ring i is
+ * rotated by i·riffle. Solid rings of length pitch − kerf sit between cutouts.
+ *
+ * - Hinge section at height s: two annular sectors of half-angle ψ(s) = ψ0 + δ(s)/R, where
+ *   δ(s) is the fillet's intrusion on the outer surface (zero for a square slot), so the
+ *   rounded roots widen the hinge and shorten its effective compliant length.
+ * - Compliances are integrated over the cutout height: Cn = ∫ ds/I_soft, Cs = ∫ ds/I_stiff,
+ *   Ca = ∫ ds/A. A ring bent at angle φ to its soft plane contributes cos²φ·Cn + sin²φ·Cs.
+ * - EI(δ) over one riffle cycle of m rings: E·m·p / (Σ ring compliances + m·(p − k)/I0),
+ *   averaged over bending directions δ for the reported (near-isotropic) EI*.
+ * - Strain: uniform moment M = κ·EI(δ); hinge fibre stress from both moment components at
+ *   the narrowest section, maximised over fibres, rings and directions.
+ * - Torsion: each hinge is a fixed-guided beam (variable width) loaded circumferentially.
+ * - Closure: a cutout closes at its centre when its soft-axis rotation times R reaches kerf.
+ */
+function evaluateCardanOval(
+  g: RawGeom,
+  kerfRaw: number,
+  pitchRaw: number,
+  separationDeg: number,
+  riffleDeg: number,
+  cornerRadius: number,
+  clearance: number,
+  umax: number,
+): CardanEval | null {
+  const k = clamp(kerfRaw, 0.05, 10);
+  const p = Math.max(k + 0.05, pitchRaw);
+  const ring = p - k;
+  const Ro = g.Ro;
+  const Ri = Math.max(1e-3, Ro - g.wall);
+  const psi0 = clamp(separationDeg, 1, 170) * DEG * 0.5;
+  const rc = resolveCornerRadius(cornerRadius, k, Ro * (Math.PI - 2 * psi0));
+  const d4 = Math.pow(Ro, 4) - Math.pow(Ri, 4);
+  const d2 = Ro * Ro - Ri * Ri;
+  const I0 = (Math.PI * d4) / 4;
+  const A0 = Math.PI * d2;
+  const J0 = 2 * I0;
+  const t = g.wall;
+  const secIn = (psi: number) => (d4 / 2) * (psi - Math.sin(psi) * Math.cos(psi));
+  const secIs = (psi: number) => (d4 / 2) * (psi + Math.sin(psi) * Math.cos(psi));
+  const psiAt = (s: number) => {
+    const d = Math.min(s, k - s);
+    const delta = rc > 1e-9 && d < rc ? rc - Math.sqrt(Math.max(0, rc * rc - (rc - d) * (rc - d))) : 0;
+    return Math.min(Math.PI / 2, psi0 + delta / Ro);
+  };
+  const N = 96;
+  const ds = k / N;
+  let Cn = 0;
+  let Cs = 0;
+  let Ca = 0;
+  let Cmin = 0;
+  let tBend = 0;
+  let tShear = 0;
+  const bAt = (psi: number) => g.Rm * 2 * psi;
+  const IminAt = (psi: number) => {
+    const b = bAt(psi);
+    return Math.min((b * t * t * t) / 12, (t * b * b * b) / 12);
+  };
+  for (let i = 0; i < N; i++) {
+    const s = (i + 0.5) * ds;
+    const psi = psiAt(s);
+    const b = bAt(psi);
+    Cn += ds / secIn(psi);
+    Cs += ds / secIs(psi);
+    Ca += ds / (2 * psi * d2);
+    Cmin += ds / IminAt(psi);
+    tBend += ((s - k / 2) * (s - k / 2) * ds) / (g.E * ((t * b * b * b) / 12));
+    tShear += ds / ((5 / 6) * g.G * t * b);
+  }
+  const In0 = secIn(psi0);
+  const Is0 = secIs(psi0);
+  if (!(In0 > 0) || !(Cn > 0)) return null;
+
+  // One riffle cycle: rings until the plane repeats (2 for 90°), else a 12-ring sample.
+  const rif = Number.isFinite(riffleDeg) ? riffleDeg : 90;
+  let m = 12;
+  for (let j = 1; j <= 12; j++) {
+    const dd = planeMod180(j * rif);
+    if (Math.min(dd, 180 - dd) < 0.5) {
+      m = j;
+      break;
+    }
+  }
+  const planes = Array.from({ length: m }, (_, i) => i * rif * DEG);
+
+  let eiSum = 0;
+  let eiMin = Infinity;
+  let eiMax = 0;
+  let strain = 0;
+  let closure = Infinity;
+  const nDir = 36;
+  const betaSteps = 12;
+  for (let q = 0; q < nDir; q++) {
+    const dir = (q / nDir) * Math.PI;
+    let comp = m * (ring / I0);
+    for (const th of planes) {
+      const c = Math.cos(th - dir);
+      comp += c * c * Cn + (1 - c * c) * Cs;
+    }
+    const ei = (g.E * m * p) / comp;
+    eiSum += ei;
+    eiMin = Math.min(eiMin, ei);
+    eiMax = Math.max(eiMax, ei);
+    const M = umax * ei;
+    for (const th of planes) {
+      const c = Math.abs(Math.cos(th - dir));
+      const sn = Math.abs(Math.sin(th - dir));
+      for (let j = 0; j <= betaSteps; j++) {
+        const beta = (j / betaSteps) * psi0;
+        const e = (M / g.E) * ((c * Ro * Math.sin(beta)) / In0 + (sn * Ro * Math.cos(beta)) / Is0);
+        strain = Math.max(strain, e);
+      }
+      if (c > 1e-6) {
+        // soft-axis rotation of this ring = (κ·EI/E)·cosφ·Cn; it closes when that times R = kerf
+        closure = Math.min(closure, (k * g.E) / (ei * c * Cn * Ro));
+      }
+    }
+  }
+  const eiAvg = eiSum / nDir;
+  const ae = (g.E * p) / (Ca + ring / A0);
+  const kPost = 1 / (tBend + tShear);
+  const kNotch = 2 * kPost * g.Rm * g.Rm;
+  const gj = p / (1 / kNotch + ring / (g.G * J0));
+  const rec = cardanPlaneRecurrence(rif);
+  const rigid = rec * p - k;
+  const clearanceLimit = rigid > 1e-9 ? (8 * clearance) / (rigid * rigid) : Infinity;
+  const Imin0 = IminAt(psi0);
+  const Lbuck = Imin0 * Cmin;
+  const bucklingLoad = (2 * 4 * Math.PI * Math.PI * g.E * Imin0) / (Lbuck * Lbuck);
+
+  return {
+    eiStar: clamp(eiAvg / g.EI0, 1e-7, 1),
+    aeStar: clamp(ae / g.AE0, 1e-7, 1),
+    gjStar: clamp(gj / g.GJ0, 1e-7, 1),
+    slotClosureCurvature: closure,
+    postStrain: strain,
+    ribStrain: 0,
+    minFeature: Math.min(Ri * 2 * psi0, ring),
+    gap: ring,
+    achievableCurvature: Math.min(closure, clearanceLimit),
+    archSlenderness: 0,
+    eiMinStar: clamp(eiMin / g.EI0, 1e-7, 1),
+    eiMaxStar: clamp(eiMax / g.EI0, 1e-7, 1),
+    bucklingLoad,
+    effectiveLength: In0 * Cn,
+  };
+}
+
 function toPublicStiffness(
   ev: CandidateEval,
   g: RawGeom,
@@ -417,6 +690,43 @@ export function estimateTransmissionStiffness(
   const pattern = effectiveTransmissionPattern(cfg, tube);
   const clearance = Math.max(0.02, (cfg.outerTube.od - 2 * cfg.outerTube.wall - cfg.innerTube.od) / 2);
   const umax = Math.max(0, tr.maxCurvature);
+
+  if (pattern === 'planar') {
+    const pl = tr.planar;
+    const pe = evaluatePlanar(
+      g,
+      pl.windowLength,
+      pl.pitch,
+      pl.postWidth,
+      (pl.planesDeg?.length ? pl.planesDeg : [0]).map((d) => d * DEG),
+      clearance,
+      umax,
+    );
+    if (pe) {
+      return { ...toPublicStiffness(pe, g, pattern), eiStiffStar: pe.eiStiffStar, postBucklingLoad: pe.bucklingLoad };
+    }
+  }
+
+  if (pattern === 'cardan_oval') {
+    const ce = evaluateCardanOval(
+      g,
+      tr.kerf,
+      tr.pitch,
+      tr.separationDeg,
+      tr.riffleDeg,
+      tr.cornerRadius ?? 0,
+      clearance,
+      umax,
+    );
+    if (ce) {
+      return {
+        ...toPublicStiffness(ce, g, pattern),
+        eiRangeStar: [ce.eiMinStar, ce.eiMaxStar],
+        postBucklingLoad: ce.bucklingLoad,
+        hingeEffectiveLength: ce.effectiveLength,
+      };
+    }
+  }
 
   const ev = evaluateCandidateStiffness(
     g,
@@ -881,6 +1191,7 @@ export function optimizeTransmission(
   materials: Material[],
   opts: TransmissionOptOptions = {},
 ): TransmissionOptResult {
+  if (opts.pattern === 'planar') return optimizePlanar(cfg, materials, opts);
   const pattern: 'discrete' | 'brickwork' = opts.pattern ?? 'discrete';
   const inferred = inferTransmissionProcess(cfg, materials);
   const process: ResolvedProcess = !opts.process || opts.process === 'auto' ? inferred : opts.process;
@@ -1032,6 +1343,193 @@ export function optimizeTransmission(
     outer,
     inner,
     brickworkBaseline,
+    summary,
+    notes,
+  };
+}
+
+/** Default smallest planar post / ring by process, mm (laser posts under ≈0.3 mm burn). */
+const PLANAR_MIN_FEATURE: Record<ResolvedProcess, number> = { laser: 0.4, sls: 0.6, fdm: 1.0 };
+const PLANAR_MIN_GJ_STAR = 0.01;
+const PLANAR_DEFAULT_AXIAL_LOAD = 10;
+
+interface PlanarCandidate {
+  pitch: number;
+  windowLength: number;
+  postWidth: number;
+  stations: number;
+  maxEi: number;
+  minGj: number;
+  minAe: number;
+  maxStrain: number;
+}
+
+/**
+ * Planar notch search: the fewest notch stations along the transmission that keep every
+ * flexible tube within its strain limit, let the windows close only beyond the required
+ * curvature (25 % margin), fit the clearance, keep the posts from buckling (3× the axial
+ * load), stay under the bending-stiffness target and keep GJ* above a floor. Ties go to
+ * the stiffer axial/torsional design (GJ* + 3·AE*, Dang et al. Eq. 3).
+ */
+function optimizePlanar(
+  cfg: SegmentConfig,
+  materials: Material[],
+  opts: TransmissionOptOptions,
+): TransmissionOptResult {
+  const inferred = inferTransmissionProcess(cfg, materials);
+  const process: ResolvedProcess = !opts.process || opts.process === 'auto' ? inferred : opts.process;
+  const curOuterPat = effectiveTransmissionPattern(cfg, 'outer');
+  const curInnerPat = effectiveTransmissionPattern(cfg, 'inner');
+  const bothSolid = curOuterPat === 'solid' && curInnerPat === 'solid';
+  const flexOuter = bothSolid || curOuterPat !== 'solid';
+  const flexInner = bothSolid || curInnerPat !== 'solid';
+  const matOuter = findMaterial(materials, cfg.outerTube.materialId);
+  const matInner = findMaterial(materials, cfg.innerTube.materialId);
+  const gOuter = makeRawGeom(cfg.outerTube, matOuter, cfg.safetyFactor);
+  const gInner = makeRawGeom(cfg.innerTube, matInner, cfg.safetyFactor);
+  const flexGeoms: RawGeom[] = [];
+  if (flexOuter) flexGeoms.push(gOuter);
+  if (flexInner) flexGeoms.push(gInner);
+
+  const clearance = Math.max(0.02, (cfg.outerTube.od - 2 * cfg.outerTube.wall - cfg.innerTube.od) / 2);
+  const umax = Math.max(1e-4, cfg.transmission.maxCurvature);
+  const planesDeg = opts.planesDeg && opts.planesDeg.length ? opts.planesDeg : cfg.transmission.planar.planesDeg;
+  const planesRad = (planesDeg.length ? planesDeg : [0]).map((d) => d * DEG);
+  const m = planesRad.length;
+  const postMin = Math.max(0.05, opts.minFeature ?? PLANAR_MIN_FEATURE[process]);
+  const ringMin = Math.max(postMin, process === 'laser' ? 0.8 : process === 'sls' ? 1.0 : 1.5);
+  const minGj = Math.max(0, opts.minGjStar ?? PLANAR_MIN_GJ_STAR);
+  const axialLoad = Math.max(0, opts.axialLoad ?? PLANAR_DEFAULT_AXIAL_LOAD);
+  const targetEiStar =
+    opts.targetEiStar != null && opts.targetEiStar > 0
+      ? clamp(opts.targetEiStar, 1e-5, 0.9)
+      : computeAutoTargetEiStar(cfg, materials, process, opts.hostEI);
+  const T = Math.max(0, cfg.transmission.length);
+  const strainCap = (g: RawGeom) => 0.9 * g.strainAllowable;
+
+  const stationsFor = (p: number, Ln: number) => {
+    const margin = Math.max(0.5, (p - Ln) / 2);
+    const usable = (T > 0 ? T : 100) - 2 * margin;
+    return usable + 1e-9 >= Ln ? Math.floor((usable - Ln + 1e-9) / p) + 1 : 0;
+  };
+
+  // Hard limits: strain, closure margin, clearance, buckling. Soft: EI target, GJ floor.
+  let best: PlanarCandidate | null = null; // meets everything
+  let bestNoGj: PlanarCandidate | null = null; // meets all but the GJ floor: most torsion
+  let bestNoEi: PlanarCandidate | null = null; // meets hard limits only: lowest EI
+  let bestAny: PlanarCandidate | null = null; // lowest strain overall
+  const score = (c: PlanarCandidate) => c.minGj + 3 * c.minAe;
+  const maxPost = Math.max(postMin, Math.min(...flexGeoms.map((g) => (g.Ro * Math.PI) / 3)));
+  const rigidMax = Math.sqrt((8 * clearance) / umax);
+  for (let w = postMin; w <= Math.min(maxPost, postMin + 1.5) + 1e-9; w += 0.05) {
+    for (let Ln = 0.4; Ln <= 10 + 1e-9; Ln += 0.1) {
+      for (let ring = ringMin; ring <= 12 + 1e-9; ring += 0.1) {
+        const p = Ln + ring;
+        if (m * p - Ln > rigidMax + 1e-9) break;
+        const stations = stationsFor(p, Ln);
+        if (stations < 1) continue;
+        let maxEi = 0;
+        let gjMin = Infinity;
+        let aeMin = Infinity;
+        let maxStrainRatio = 0;
+        let hardOk = true;
+        let valid = true;
+        for (const g of flexGeoms) {
+          const ev = evaluatePlanar(g, Ln, p, w, planesRad, clearance, umax);
+          if (!ev) {
+            valid = false;
+            break;
+          }
+          maxStrainRatio = Math.max(maxStrainRatio, ev.postStrain / strainCap(g));
+          if (ev.postStrain > strainCap(g)) hardOk = false;
+          if (ev.slotClosureCurvature < 1.25 * umax) hardOk = false;
+          if (ev.achievableCurvature < umax) hardOk = false;
+          if (ev.bucklingLoad < 3 * axialLoad) hardOk = false;
+          // posts narrow toward the bore in a radial laser cut: the floor applies everywhere
+          if (ev.minFeature < postMin - 1e-9) hardOk = false;
+          maxEi = Math.max(maxEi, ev.eiStar);
+          gjMin = Math.min(gjMin, ev.gjStar);
+          aeMin = Math.min(aeMin, ev.aeStar);
+        }
+        if (!valid) continue;
+        const cand: PlanarCandidate = {
+          pitch: roundTo(p, 2),
+          windowLength: roundTo(Ln, 2),
+          postWidth: roundTo(w, 2),
+          stations,
+          maxEi,
+          minGj: gjMin,
+          minAe: aeMin,
+          maxStrain: maxStrainRatio,
+        };
+        if (!bestAny || cand.maxStrain < bestAny.maxStrain) bestAny = cand;
+        if (!hardOk) continue;
+        if (!bestNoEi || cand.maxEi < bestNoEi.maxEi) bestNoEi = cand;
+        if (cand.maxEi > targetEiStar) continue;
+        if (!bestNoGj || cand.minGj > bestNoGj.minGj) bestNoGj = cand;
+        if (cand.minGj < minGj) continue;
+        if (!best || cand.stations < best.stations || (cand.stations === best.stations && score(cand) > score(best))) {
+          best = cand;
+        }
+      }
+    }
+  }
+
+  const notes: string[] = [];
+  const chosen = best ?? bestNoGj ?? bestNoEi ?? bestAny;
+  const relaxedTarget = !best;
+  if (!best && bestNoGj) {
+    notes.push(
+      `No planar design reached GJ* ≥ ${(minGj * 100).toFixed(1)} % within the bending target; chose the most torsionally stiff one.`,
+    );
+  } else if (!best && !bestNoGj && bestNoEi) {
+    notes.push(
+      `In-plane EI* ≤ ${(targetEiStar * 100).toFixed(2)} % could not be met with posts ≥ ${postMin.toFixed(2)} mm; chose the most flexible valid design.`,
+    );
+  } else if (!best && !bestNoEi) {
+    notes.push(
+      'No planar design met the strain, closure, clearance and buckling limits; chose the lowest-strain design. ' +
+        'Reduce the required curvature or the minimum post width.',
+    );
+  }
+  if (!opts.planesDeg || !opts.planesDeg.length) {
+    notes.push('No upstream bending section was found; check the bend plane by hand.');
+  }
+
+  const planar = chosen
+    ? { pitch: chosen.pitch, windowLength: chosen.windowLength, postWidth: chosen.postWidth, planesDeg: [...planesDeg] }
+    : { ...cfg.transmission.planar, planesDeg: [...planesDeg] };
+  const patch: Partial<TransmissionConfig> = {
+    pattern: flexOuter ? 'planar' : 'solid',
+    innerPattern: flexInner ? (flexOuter ? 'same' : 'planar') : 'solid',
+    planar,
+  };
+  const patchedCfg: SegmentConfig = { ...cfg, transmission: { ...cfg.transmission, ...patch } };
+  const outer = estimateTransmissionStiffness(patchedCfg, 'outer', matOuter);
+  const inner = estimateTransmissionStiffness(patchedCfg, 'inner', matInner);
+  const primary = flexOuter ? outer : inner;
+  const primaryLabel = flexOuter ? 'Outer' : 'Inner';
+  if (primary.postStrain > primary.strainAllowable) {
+    notes.push(
+      `Estimated post strain (${(primary.postStrain * 100).toFixed(2)}%) exceeds allowable ${(primary.strainAllowable * 100).toFixed(2)}% at κ = ${(umax * 1000).toFixed(0)} 1/m.`,
+    );
+  }
+  const stations = chosen?.stations ?? 0;
+  const summary =
+    `${process.toUpperCase()} planar: ${stations} notch pairs per tube (${2 * stations} windows), ` +
+    `posts ${planar.postWidth.toFixed(2)} mm × ${planar.windowLength.toFixed(1)} mm every ${planar.pitch.toFixed(1)} mm. ` +
+    `${primaryLabel} in-plane EI* ${(primary.eiStar * 100).toFixed(3)}% (target ≤ ${(targetEiStar * 100).toFixed(2)}%${relaxedTarget ? ', relaxed' : ''}), ` +
+    `AE* ${(primary.aeStar * 100).toFixed(1)}%, GJ* ${(primary.gjStar * 100).toFixed(2)}%, ` +
+    `post strain ${(primary.postStrain * 100).toFixed(2)}%.`;
+
+  return {
+    patch,
+    process,
+    pattern: 'planar',
+    targetEiStar,
+    relaxedTarget,
+    outer,
+    inner,
     summary,
     notes,
   };

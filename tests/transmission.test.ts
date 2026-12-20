@@ -1,7 +1,17 @@
 import { describe, expect, it } from 'vitest';
-import { PRINTED_DEMO, PAPER_NITINOL, makeSegment } from '../src/core/defaults';
+import { PRINTED_DEMO, PAPER_NITINOL, defaultShape, makeSegment } from '../src/core/defaults';
 import { designProject } from '../src/core/design/robot';
-import { effectiveTransmissionPattern, transmissionDesign } from '../src/core/fab/transmission';
+import {
+  effectiveTransmissionPattern,
+  planeMod180,
+  planarMisalignmentDeg,
+  transmissionDesign,
+  upstreamBendPlanesDeg,
+} from '../src/core/fab/transmission';
+import { assembleRobot } from '../src/core/design/robot';
+import { normalizeProject } from '../src/state/useProject';
+import { tubeToRt1000Gcode } from '../src/core/export/gcodeRt1000';
+import type { Project, SegmentConfig } from '../src/core/types';
 import { estimateTransmissionStiffness, optimizeTransmission } from '../src/core/fab/transmissionOpt';
 import { MATERIALS, findMaterial } from '../src/core/materials';
 import { buildLaserPatterns } from '../src/core/fab/patterns';
@@ -610,5 +620,197 @@ describe('transmission stiffness model and auto-optimizer', () => {
     expect(ssStiff.ribStrainLimit).toBeCloseTo(stainless.strainLimit, 6);
     expect(ssStiff.peakStrain).toBeGreaterThan(stainless.strainLimit);
     expect(ssStiff.strainStatus).toBe('error');
+  });
+});
+
+describe('planar notch transmission', () => {
+  // Section-2-like nitinol pair running through a stiffer upstream section.
+  const planarSeg = (planar: Partial<SegmentConfig['transmission']['planar']> = {}): SegmentConfig => {
+    const base = makeSegment({
+      outerTube: { od: 5.994, wall: 0.254, materialId: 'nitinol' },
+      innerTube: { od: 5.001, wall: 0.239, materialId: 'nitinol' },
+      shape: defaultShape('constant', 0.02),
+    });
+    return {
+      ...base,
+      transmission: {
+        ...base.transmission,
+        length: 87,
+        pattern: 'planar',
+        innerPattern: 'same',
+        maxCurvature: 0.029,
+        planar: { pitch: 6.4, windowLength: 2.1, postWidth: 0.4, planesDeg: [124.7], ...planar },
+      },
+    };
+  };
+  const nitinol = findMaterial(MATERIALS, 'nitinol');
+
+  it('cuts a pair of opposing windows per station on the bend plane, the same on both tubes', () => {
+    const cfg = planarSeg();
+    for (const tube of ['outer', 'inner'] as const) {
+      const d = transmissionDesign(cfg, tube);
+      const R = (tube === 'outer' ? cfg.outerTube.od : cfg.innerTube.od) / 2;
+      const stations = d.meta.segments;
+      expect(stations).toBe(Math.floor((87 - 2 * Math.max(0.5, 4.3 / 2) - 2.1) / 6.4) + 1);
+      expect(d.cuts).toHaveLength(2 * stations);
+      expect(d.meta.slotCount).toBe(2 * stations);
+      for (let i = 0; i < stations; i++) {
+        const [a, b] = [d.cuts[2 * i], d.cuts[2 * i + 1]];
+        expect(a.angleCenter).toBeCloseTo((124.7 * Math.PI) / 180, 9);
+        expect(b.angleCenter).toBeCloseTo((304.7 * Math.PI) / 180, 9);
+        expect(a.angleSpan).toBeCloseTo(Math.PI - 0.4 / R, 9);
+        expect(a.z1 - a.z0).toBeCloseTo(2.1, 9);
+        if (i > 0) expect(a.z0 - d.cuts[2 * i - 2].z0).toBeCloseTo(6.4, 9);
+      }
+      // centred in the transmission length
+      expect(d.cuts[0].z0).toBeCloseTo(87 - d.cuts[d.cuts.length - 1].z1, 9);
+      expect(d.meta.minFeature).toBeCloseTo(Math.min(0.4, (0.4 * (R - (tube === 'outer' ? 0.254 : 0.239))) / R), 9);
+    }
+    // Several planes: successive stations cycle through them.
+    const two = transmissionDesign(planarSeg({ planesDeg: [0, 90] }), 'outer');
+    expect(two.cuts[0].angleCenter).toBeCloseTo(0, 9);
+    expect(two.cuts[2].angleCenter).toBeCloseTo(Math.PI / 2, 9);
+    expect(two.cuts[4].angleCenter).toBeCloseTo(0, 9);
+  });
+
+  it('finds the upstream bending plane in the section frame and matches the 3D assembly', () => {
+    const s1 = makeSegment({ rollDeg: -22.5, notches: 8, activeLength: 60, shape: defaultShape('constant', 0.02) });
+    const s2 = { ...planarSeg(), id: 'seg-b', rollDeg: 55.3, activeLength: 50 };
+    const s3 = { ...planarSeg(), id: 'seg-c', rollDeg: 30, activeLength: 40 };
+    const project: Project = { ...PRINTED_DEMO(), segments: [s1, s2, s3] };
+    expect(upstreamBendPlanesDeg(project, s1.id)).toEqual([]);
+    const p2 = upstreamBendPlanesDeg(project, s2.id);
+    expect(p2).toHaveLength(1);
+    expect(p2[0]).toBeCloseTo(planeMod180(-55.3), 9);
+    const p3 = upstreamBendPlanesDeg(project, s3.id);
+    expect(p3.map((v) => +v.toFixed(6))).toEqual([planeMod180(-30), planeMod180(-85.3)].map((v) => +v.toFixed(6)));
+    expect(planarMisalignmentDeg({ ...s2.transmission.planar, planesDeg: [p2[0] + 180] }, p2)).toBeCloseTo(0, 9);
+    expect(planarMisalignmentDeg({ ...s2.transmission.planar, planesDeg: [p2[0] + 30] }, p2)).toBeCloseTo(30, 9);
+
+    // In the assembled robot, the window direction of section 2 must lie in section 1's
+    // bending plane: perpendicular to section 1's local y axis.
+    const designed = designProject(project);
+    const asm = assembleRobot(project, designed.segments);
+    const rot = (q: number[], v: number[]) => {
+      const [x, y, z, w] = q;
+      const [vx, vy, vz] = v;
+      const tx = 2 * (y * vz - z * vy), ty = 2 * (z * vx - x * vz), tz = 2 * (x * vy - y * vx);
+      return [vx + w * tx + (y * tz - z * ty), vy + w * ty + (z * tx - x * tz), vz + w * tz + (x * ty - y * tx)];
+    };
+    const q1 = asm.worldSegments[0].base.quaternion;
+    const q2 = asm.worldSegments[1].base.quaternion;
+    const y1 = rot(q1, [0, 1, 0]);
+    const th = (p2[0] * Math.PI) / 180;
+    const d2 = rot(q2, [Math.cos(th), Math.sin(th), 0]);
+    expect(Math.abs(y1[0] * d2[0] + y1[1] * d2[1] + y1[2] * d2[2])).toBeLessThan(1e-9);
+  });
+
+  it('models in-plane, out-of-plane, axial and torsional stiffness and post strain', () => {
+    const cfg = planarSeg({ planesDeg: [0] });
+    const st = estimateTransmissionStiffness(cfg, 'outer', nitinol);
+    const Ro = 5.994 / 2, Ri = Ro - 0.254, psi = 0.4 / (2 * Ro);
+    const d4 = Ro ** 4 - Ri ** 4;
+    const In = (d4 / 2) * (psi - Math.sin(psi) * Math.cos(psi));
+    const I0 = (Math.PI * d4) / 4;
+    const eiEff = (nitinol.E * 6.4) / (2.1 / In + 4.3 / I0);
+    expect(st.EI).toBeCloseTo(eiEff, 6);
+    const strain = ((0.029 * eiEff) / (nitinol.E * In)) * Ro * Math.sin(psi);
+    expect(st.postStrain).toBeCloseTo(strain, 9);
+    expect(st.ribStrain).toBe(0);
+    expect(st.eiStiffStar!).toBeGreaterThan(100 * st.eiStar);
+    expect(st.aeStar).toBeGreaterThan(st.eiStar * 50);
+    expect(st.postBucklingLoad!).toBeGreaterThan(100);
+    // Longer windows: softer in torsion, lower strain.
+    const longer = estimateTransmissionStiffness(planarSeg({ planesDeg: [0], windowLength: 4 }), 'outer', nitinol);
+    expect(longer.gjStar).toBeLessThan(st.gjStar);
+    expect(longer.postStrain).toBeLessThan(st.postStrain);
+    // Capacity: windows close at Ln / (R·p).
+    expect(transmissionDesign(cfg, 'outer').meta.achievableCurvature).toBeCloseTo(Math.min(2.1 / (Ro * 6.4), (8 * 0.2425) / 4.3 ** 2), 6);
+  });
+
+  it('optimizes to a few dozen windows within strain, stiffness, torsion and buckling limits', () => {
+    const cfg = planarSeg();
+    const hostEI = 15000;
+    const opt = optimizeTransmission(cfg, MATERIALS, { pattern: 'planar', hostEI, planesDeg: [124.7], axialLoad: 7 });
+    expect(opt.pattern).toBe('planar');
+    expect(opt.relaxedTarget).toBe(false);
+    expect(opt.patch.planar!.planesDeg).toEqual([124.7]);
+    const tuned = { ...cfg, transmission: { ...cfg.transmission, ...opt.patch } };
+    const d = transmissionDesign(tuned, 'outer');
+    expect(d.meta.slotCount).toBeLessThanOrEqual(40);
+    // the narrowest post (inner surface of a radial laser cut) still meets the 0.4 mm floor
+    expect(d.meta.minFeature).toBeGreaterThanOrEqual(0.4 - 1e-9);
+    expect(d.meta.achievableCurvature).toBeGreaterThanOrEqual(0.029);
+    for (const st of [opt.outer, opt.inner]) {
+      expect(st.postStrain).toBeLessThanOrEqual(0.9 * st.strainAllowable + 1e-9);
+      expect(st.eiStar).toBeLessThanOrEqual(opt.targetEiStar + 1e-12);
+      expect(st.gjStar).toBeGreaterThanOrEqual(0.01);
+      expect(st.postBucklingLoad!).toBeGreaterThanOrEqual(21);
+      expect(st.strainStatus).toBe('ok');
+    }
+    expect((opt.outer.EI + opt.inner.EI) / hostEI).toBeLessThan(0.11);
+    // A lower torsion floor trades twist stiffness for fewer notches.
+    const fewer = optimizeTransmission(cfg, MATERIALS, { pattern: 'planar', hostEI, planesDeg: [124.7], axialLoad: 7, minGjStar: 0.005 });
+    const dFewer = transmissionDesign({ ...cfg, transmission: { ...cfg.transmission, ...fewer.patch } }, 'outer');
+    expect(dFewer.meta.slotCount).toBeLessThan(d.meta.slotCount);
+    expect(fewer.outer.gjStar).toBeLessThan(opt.outer.gjStar);
+  });
+
+  it('exports the windows to the laser G-code and a watertight mesh', () => {
+    const project: Project = {
+      ...PRINTED_DEMO(),
+      segments: [
+        makeSegment({ notches: 8, activeLength: 87, outerTube: { od: 8, wall: 0.328, materialId: 'nitinol' }, innerTube: { od: 6.9, wall: 0.23, materialId: 'nitinol' } }),
+        { ...planarSeg(), id: 'seg-planar', rollDeg: 55.3, activeLength: 60, notches: 10 },
+      ],
+    };
+    const res = designProject(project).segments[1];
+    const cfg = project.segments[1];
+    const d = transmissionDesign(cfg, 'outer');
+    const pats = buildLaserPatterns(cfg, res, true);
+    const txCuts = pats[0].cuts.filter((c) => c.kind === 'transmission');
+    expect(txCuts).toHaveLength(d.cuts.length);
+    for (const c of txCuts) expect(c.width).toBeCloseTo((Math.PI - 0.4 / 2.997) * 2.997, 6);
+    const g = tubeToRt1000Gcode(pats[0], {});
+    expect((g.gcode.match(/\(Start of cut \d+ - Transmission slot/g) ?? []).length).toBe(d.cuts.length);
+
+    const full = buildSegmentTubes(cfg, res, { includeTransmission: true });
+    const noTx = buildSegmentTubes({ ...cfg, transmission: { ...cfg.transmission, pattern: 'solid' } }, res, { includeTransmission: true });
+    const mesh = full.outer.mesh;
+    const directed = new Map<string, number>();
+    const undirected = new Set<string>();
+    const q = mesh.positions;
+    const key = (i: number) => `${q[i * 3].toFixed(4)},${q[i * 3 + 1].toFixed(4)},${q[i * 3 + 2].toFixed(4)}`;
+    for (let t = 0; t < mesh.triangles.length; t += 3) {
+      const k = [0, 1, 2].map((j) => key(mesh.triangles[t + j]));
+      for (let e = 0; e < 3; e++) {
+        const a = k[e];
+        const b = k[(e + 1) % 3];
+        directed.set(`${a}->${b}`, (directed.get(`${a}->${b}`) ?? 0) + 1);
+        undirected.add(a < b ? `${a}|${b}` : `${b}|${a}`);
+      }
+    }
+    let open = 0;
+    for (const ek of undirected) {
+      const [a, b] = ek.split('|');
+      if ((directed.get(`${a}->${b}`) ?? 0) !== 1 || (directed.get(`${b}->${a}`) ?? 0) !== 1) open++;
+    }
+    expect(open).toBe(0);
+    // Removed volume = windows' annular sectors × window length.
+    const Ro = 5.994 / 2, Ri = Ro - 0.254;
+    const removed = d.cuts.reduce((acc, c) => acc + (c.angleSpan / 2) * (Ro * Ro - Ri * Ri) * (c.z1 - c.z0), 0);
+    expect((noTx.outer.mesh.volume - mesh.volume) / removed).toBeGreaterThan(0.99);
+    expect((noTx.outer.mesh.volume - mesh.volume) / removed).toBeLessThan(1.01);
+  });
+
+  it('fills planar defaults for older project files and keeps saved settings', () => {
+    const old = PRINTED_DEMO() as unknown as { segments: { transmission: Record<string, unknown> }[] };
+    for (const s of old.segments) delete s.transmission.planar;
+    const loaded = normalizeProject(JSON.parse(JSON.stringify(old)))!;
+    for (const s of loaded.segments) expect(s.transmission.planar.planesDeg).toEqual([0]);
+    const saved = PRINTED_DEMO();
+    saved.segments[1].transmission.planar = { pitch: 5, windowLength: 2, postWidth: 0.6, planesDeg: [120, 30] };
+    const back = normalizeProject(JSON.parse(JSON.stringify(saved)))!;
+    expect(back.segments[1].transmission.planar).toEqual({ pitch: 5, windowLength: 2, postWidth: 0.6, planesDeg: [120, 30] });
   });
 });

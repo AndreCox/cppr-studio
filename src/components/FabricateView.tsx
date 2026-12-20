@@ -334,7 +334,7 @@ export function FabricateView({ project, result, onToast, onExportReport }: Prop
                         {r.full.inner.totalLength !== r.full.outer.totalLength ? ` · full inner ${r.full.inner.totalLength.toFixed(0)} mm` : ''}
                         {r.full.outerExtension > 0 ? ` · +${r.full.outerExtension} solid outer` : ''}
                         {r.full.innerExtension > 0 ? ` · +${r.full.innerExtension} solid inner` : ''}
-                        {nSlots > 0 ? ` · ${nSlots} transmission slots` : r.cfg.transmission.pattern === 'solid' ? ' · solid transmission' : ''}{r.cfg.tipFeature?.enabled ? ` · +${r.cfg.tipFeature.extension} tip cross-pin` : ''}
+                        {nSlots > 0 ? ` · ${nSlots} transmission ${txO.pattern === 'planar' || txI.pattern === 'planar' ? 'windows' : txO.pattern === 'cardan_oval' || txI.pattern === 'cardan_oval' ? 'oval cutouts' : 'slots'}` : r.cfg.transmission.pattern === 'solid' ? ' · solid transmission' : ''}{r.cfg.tipFeature?.enabled ? ` · +${r.cfg.tipFeature.extension} tip cross-pin` : ''}
                       </div>
                     </div>
                   </div>

@@ -1,7 +1,7 @@
 import { sectionProps } from '../geometry/section';
 import type { SegmentConfig, SegmentResult, TubeSpec } from '../types';
 import { norm2pi } from './build';
-import { resolveTipFeature } from './tipFeature';
+import { resolveBaseHole, resolveTipFeature } from './tipFeature';
 import { transmissionDesign } from './transmission';
 
 export interface CutRegion {
@@ -11,6 +11,14 @@ export interface CutRegion {
   z0: number;
   z1: number;
   kind: 'notch' | 'transmission';
+  /** Corner fillet radius of the whole window, mm (absent/0 = sharp rectangle). */
+  cornerRadius?: number;
+  /**
+   * Circumferential extent of the whole (unsplit) window in this piece's u frame, mm. A
+   * rounded window split at the seam is drawn as the whole outline clipped to [u0, u1].
+   */
+  fullU0?: number;
+  fullU1?: number;
 }
 
 /**
@@ -26,6 +34,8 @@ export interface PatternCut {
   z0: number;
   z1: number;
   kind: CutRegion['kind'];
+  /** Corner fillet radius on the unrolled surface, mm (absent/0 = sharp rectangle). */
+  cornerRadius?: number;
 }
 
 export interface PatternHole {
@@ -76,17 +86,76 @@ function tubeGeom(t: TubeSpec) {
   return { od: t.od, id: t.od - 2 * t.wall };
 }
 
-function wrapRegions(centerU: number, halfArc: number, circ: number, z0: number, z1: number, kind: CutRegion['kind']): CutRegion[] {
+function wrapRegions(
+  centerU: number,
+  halfArc: number,
+  circ: number,
+  z0: number,
+  z1: number,
+  kind: CutRegion['kind'],
+  cornerRadius = 0,
+): CutRegion[] {
   const width = Math.min(circ, Math.max(0, 2 * halfArc));
   if (width <= 1e-6) return [];
   if (width >= circ - 1e-6) return [{ u0: 0, u1: circ, z0, z1, kind }];
   const start = ((centerU - width / 2) % circ + circ) % circ;
   const end = start + width;
-  if (end <= circ) return [{ u0: start, u1: end, z0, z1, kind }];
+  const round = cornerRadius > 1e-6 ? { cornerRadius } : {};
+  if (end <= circ) return [{ u0: start, u1: end, z0, z1, kind, ...round, ...(cornerRadius > 1e-6 ? { fullU0: start, fullU1: end } : {}) }];
   return [
-    { u0: start, u1: circ, z0, z1, kind },
-    { u0: 0, u1: end - circ, z0, z1, kind },
+    { u0: start, u1: circ, z0, z1, kind, ...round, ...(cornerRadius > 1e-6 ? { fullU0: start, fullU1: end } : {}) },
+    { u0: 0, u1: end - circ, z0, z1, kind, ...round, ...(cornerRadius > 1e-6 ? { fullU0: start - circ, fullU1: end - circ } : {}) },
   ].filter((r) => r.u1 - r.u0 > 1e-6);
+}
+
+/**
+ * Closed outline of a rectangle [u0, u1] × [z0, z1] with corner fillets of radius r,
+ * counter-clockwise, `segs` straight pieces per quarter arc.
+ */
+export function roundedRectOutline(
+  u0: number,
+  u1: number,
+  z0: number,
+  z1: number,
+  r: number,
+  segs = 12,
+): { u: number; z: number }[] {
+  const rr = Math.max(0, Math.min(r, (u1 - u0) / 2, (z1 - z0) / 2));
+  if (rr <= 1e-9) return [{ u: u0, z: z0 }, { u: u1, z: z0 }, { u: u1, z: z1 }, { u: u0, z: z1 }];
+  const pts: { u: number; z: number }[] = [];
+  const corners: [number, number, number][] = [
+    [u1 - rr, z0 + rr, -Math.PI / 2],
+    [u1 - rr, z1 - rr, 0],
+    [u0 + rr, z1 - rr, Math.PI / 2],
+    [u0 + rr, z0 + rr, Math.PI],
+  ];
+  for (const [cu, cz, a0] of corners) {
+    for (let i = 0; i <= segs; i++) {
+      const a = a0 + (i / segs) * (Math.PI / 2);
+      const p = { u: cu + rr * Math.cos(a), z: cz + rr * Math.sin(a) };
+      const last = pts[pts.length - 1];
+      if (!last || Math.hypot(p.u - last.u, p.z - last.z) > 1e-9) pts.push(p);
+    }
+  }
+  return pts;
+}
+
+/** Outline of one (possibly seam-split) cut region on the unrolled surface. */
+export function regionOutline(region: CutRegion): { u: number; z: number }[] {
+  const r = region.cornerRadius ?? 0;
+  if (!(r > 1e-6)) {
+    return [
+      { u: region.u0, z: region.z0 },
+      { u: region.u1, z: region.z0 },
+      { u: region.u1, z: region.z1 },
+      { u: region.u0, z: region.z1 },
+    ];
+  }
+  const f0 = region.fullU0 ?? region.u0;
+  const f1 = region.fullU1 ?? region.u1;
+  const whole = roundedRectOutline(f0, f1, region.z0, region.z1, r);
+  if (f0 >= region.u0 - 1e-9 && f1 <= region.u1 + 1e-9) return whole;
+  return clipPolyToStrip(whole, region.u0, region.u1);
 }
 
 /** Convert the shared transmission geometry into unrolled cut rectangles. */
@@ -120,10 +189,14 @@ function transmissionRegions(
   const cuts: PatternCut[] = [];
   for (const c of design.cuts) {
     const halfArc = (c.angleSpan / 2) * R;
-    regions.push(...wrapRegions(c.angleCenter * R, halfArc, circ, c.z0 + zOffset, c.z1 + zOffset, 'transmission'));
+    const rc = c.cornerRadius ?? 0;
+    regions.push(...wrapRegions(c.angleCenter * R, halfArc, circ, c.z0 + zOffset, c.z1 + zOffset, 'transmission', rc));
     const width = Math.min(circ, Math.max(0, 2 * halfArc));
     if (width > 1e-6) {
-      cuts.push({ uCenter: c.angleCenter * R, width, z0: c.z0 + zOffset, z1: c.z1 + zOffset, kind: 'transmission' });
+      cuts.push({
+        uCenter: c.angleCenter * R, width, z0: c.z0 + zOffset, z1: c.z1 + zOffset, kind: 'transmission',
+        ...(rc > 1e-6 ? { cornerRadius: rc } : {}),
+      });
     }
   }
   const m = design.meta;
@@ -190,9 +263,12 @@ export function buildLaserPatterns(cfg: SegmentConfig, res: SegmentResult, inclu
       const cutAngle = norm2pi(t.phi(i) - Math.PI);
       const z0 = activeStart + n.zCenter - n.h / 2;
       const z1 = z0 + n.h;
-      regions.push(...wrapRegions((cutAngle * R), halfArc, circ, z0, z1, 'notch'));
       const width = Math.min(circ, Math.max(0, 2 * halfArc));
-      if (width > 1e-6) notchCuts.push({ uCenter: cutAngle * R, width, z0, z1, kind: 'notch' });
+      const rc = Math.min(Math.max(0, cfg.notchCornerRadius ?? 0), n.h / 2, width / 2);
+      regions.push(...wrapRegions((cutAngle * R), halfArc, circ, z0, z1, 'notch', rc));
+      if (width > 1e-6) {
+        notchCuts.push({ uCenter: cutAngle * R, width, z0, z1, kind: 'notch', ...(rc > 1e-6 ? { cornerRadius: rc } : {}) });
+      }
     });
     const tr = transmissionRegions(cfg, R, includeTransmission, t.tube, extension);
     const notes = [...tr.notes];
@@ -207,6 +283,28 @@ export function buildLaserPatterns(cfg: SegmentConfig, res: SegmentResult, inclu
         `Tip cross-pin: Ø${tipResolved.holeDiameter.toFixed(2)} mm hole ${tipResolved.holeDistance.toFixed(1)} mm from the ` +
           `extended tip, two openings 180° apart. Cut both openings on each tube.`,
       );
+    }
+    if (includeTransmission && cfg.baseHole?.enabled && (cfg.baseHole.tubes === 'both' || cfg.baseHole.tubes === t.tube)) {
+      const firstCut = Math.min(
+        ...tr.cuts.map((c) => c.z0),
+        ...notchCuts.map((c) => c.z0),
+        Infinity,
+      );
+      const base = resolveBaseHole(cfg, t.tube, firstCut, total);
+      if (base) {
+        for (const off of [0, Math.PI]) {
+          holes.push({ u: norm2pi(base.angleRad + off) * R, z: base.zH, diameter: base.holeDiameter });
+        }
+        notes.push(
+          `Mounting cross-pin: Ø${base.holeDiameter.toFixed(2)} mm hole ${base.holeDistance.toFixed(1)} mm from the proximal end, ` +
+            'two openings 180° apart, for the gearbox / drive coupling.',
+        );
+      } else {
+        notes.push(
+          `Mounting cross-pin skipped on the ${t.tube} tube: the hole does not fit in the solid tube before the first cut ` +
+            `(${Number.isFinite(firstCut) ? firstCut.toFixed(1) : '–'} mm from the proximal end). Lengthen the solid end or move the hole.`,
+        );
+      }
     }
     if (extension > 0) {
       notes.push(
@@ -297,6 +395,10 @@ export function patternCutCount(pattern: TubePattern): number {
 }
 
 export function regionPath(region: CutRegion): string {
+  if ((region.cornerRadius ?? 0) > 1e-6) {
+    const pts = regionOutline(region);
+    return pts.map((pt, i) => `${i === 0 ? 'M' : 'L'} ${pt.u.toFixed(3)} ${pt.z.toFixed(3)}`).join(' ') + ' Z';
+  }
   const w = region.u1 - region.u0;
   const h = region.z1 - region.z0;
   return `M ${region.u0.toFixed(3)} ${region.z0.toFixed(3)} h ${w.toFixed(3)} v ${h.toFixed(3)} h ${(-w).toFixed(3)} z`;
@@ -479,7 +581,11 @@ export function patternToDxf(patterns: TubePattern[]): string {
     const { x, y, width, height } = panel;
     emitRect(x, y, x + width, y + height, 'REF');
     for (const r of panel.pattern.regions) {
-      emitRect(x + r.u0, y + r.z0, x + r.u1, y + r.z1, 'CUT');
+      if ((r.cornerRadius ?? 0) > 1e-6) {
+        emitPoly(regionOutline(r).map((pt) => ({ x: x + pt.u, y: y + pt.z })), 'CUT');
+      } else {
+        emitRect(x + r.u0, y + r.z0, x + r.u1, y + r.z1, 'CUT');
+      }
     }
     for (const h of panel.pattern.holes) {
       for (const poly of unrolledHolePolygons(h, panel.pattern.radius, panel.pattern.circumference)) {

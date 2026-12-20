@@ -12,6 +12,45 @@ export interface MeshNotch {
   cutAngle: number;
   /** Optional per-notch cut profile (defaults to the tube's cutType) */
   cutType?: CutType;
+  /**
+   * Radial cuts only: fillet radius of the four corners of the window on the unrolled outer
+   * surface, mm (oval / stadium cutouts). Absent or 0 = sharp rectangle.
+   */
+  cornerRadius?: number;
+}
+
+/** Smallest corner radius that is modelled as rounded (smaller ones are cut sharp). */
+const MIN_ROUNDED_CORNER = 0.01;
+
+/**
+ * A rounded (oval / stadium) radial window as a stack of abutting exact radial sectors:
+ * each corner fillet becomes `stepsPerCorner` steps whose half-arc follows the fillet at the
+ * step's mid-angle, and the straight middle stays one full-width sector. Used for the mesh
+ * and the STEP cut tools; the 2D pattern and G-code use the exact arcs.
+ */
+export function expandRoundedNotch(n: MeshNotch, stepsPerCorner = 6): MeshNotch[] {
+  const h = n.h;
+  const g = n.g;
+  const rc = Math.min(n.cornerRadius ?? 0, h / 2, g);
+  const base: MeshNotch = { zCenter: n.zCenter, h: n.h, g: n.g, cutAngle: n.cutAngle, cutType: n.cutType };
+  if (!(rc > MIN_ROUNDED_CORNER) || (n.cutType && n.cutType !== 'radial')) return [base];
+  const z0 = n.zCenter - h / 2;
+  const z1 = n.zCenter + h / 2;
+  const N = Math.max(1, Math.round(stepsPerCorner));
+  const t = (k: number) => (k / N) * (Math.PI / 2);
+  // distance from the window edge d = rc(1 − cos t), half-arc there = g − rc + rc·sin t
+  const dist = (k: number) => rc * (1 - Math.cos(t(k)));
+  const halfAt = (tm: number) => g - rc + rc * Math.sin(tm);
+  const out: MeshNotch[] = [];
+  const push = (za: number, zb: number, gg: number) => {
+    if (zb - za > 1e-6) {
+      out.push({ zCenter: (za + zb) / 2, h: zb - za, g: Math.max(1e-6, gg), cutAngle: n.cutAngle, cutType: 'radial' });
+    }
+  };
+  for (let k = 0; k < N; k++) push(z0 + dist(k), z0 + dist(k + 1), halfAt(0.5 * (t(k) + t(k + 1))));
+  push(z0 + rc, z1 - rc, g);
+  for (let k = N - 1; k >= 0; k--) push(z1 - dist(k + 1), z1 - dist(k), halfAt(0.5 * (t(k) + t(k + 1))));
+  return out.length ? out : [base];
 }
 
 export interface Mesh {
@@ -191,6 +230,23 @@ interface NotchGeom {
   c: number;
   g: number;
   cutType: CutType;
+  /** Rounded-window steps: shared id (0 = a plain notch) and whether to cap each end. */
+  group?: number;
+  capLo?: boolean;
+  capHi?: boolean;
+}
+
+/** Ring angles within [start, start + span], in order (wrapping through 0). */
+function pickArc(ring: number[], start: number, span: number): number[] {
+  const s = norm2pi(start);
+  const picked: { d: number; ang: number }[] = [];
+  for (let k = 0; k < ring.length - 1; k++) {
+    let d = norm2pi(ring[k] - s);
+    if (d > TAU - 1e-6) d = 0;
+    if (d <= span + 1e-6) picked.push({ d, ang: ring[k] });
+  }
+  picked.sort((p, q) => p.d - q.d);
+  return picked.map((p) => p.ang);
 }
 
 function notchGeometry(tube: TubeGeometry, cutType: CutType, n: MeshNotch): NotchGeom {
@@ -272,19 +328,45 @@ export function buildTubeMesh(
   cutType: CutType,
   notches: MeshNotch[],
   totalLength: number,
-  opts: { omitTopCap?: boolean; extraTopAngles?: number[] } = {},
+  opts: { omitTopCap?: boolean; extraTopAngles?: number[]; omitBottomCap?: boolean; extraBottomAngles?: number[] } = {},
 ): Mesh {
   const R = tube.od / 2;
   const a = Math.max(0, tube.id / 2);
   const b = new Builder();
-  const geoms = notches
-    .map((n) => notchGeometry(tube, n.cutType ?? cutType, n))
-    .filter((n) => n.z0 >= -1e-9 && n.z1 <= totalLength + 1e-9 && n.z1 > n.z0 + 1e-9);
+  const expanded: NotchGeom[] = [];
+  let groupSeq = 0;
+  for (const n of notches) {
+    const ct = n.cutType ?? cutType;
+    const steps = ct === 'radial' && (n.cornerRadius ?? 0) > MIN_ROUNDED_CORNER ? expandRoundedNotch({ ...n, cutType: 'radial' }) : [n];
+    const gid = steps.length > 1 ? ++groupSeq : 0;
+    steps.forEach((s, j) => {
+      const g = notchGeometry(tube, ct, s);
+      g.group = gid;
+      g.capLo = j === 0;
+      g.capHi = j === steps.length - 1;
+      expanded.push(g);
+    });
+  }
+  const geoms = expanded.filter((n) => n.z0 >= -1e-9 && n.z1 <= totalLength + 1e-9 && n.z1 > n.z0 + 1e-9);
   geoms.sort((p, q) => p.z0 - q.z0);
 
   const nFill = 72;
   const baseAngles: number[] = [];
-  for (let i = 0; i < nFill; i++) pushUniqueAngle(baseAngles, (TAU * i) / nFill);
+  // Fill angles only smooth the cylinder; drop any that sit almost on a cut edge, which would
+  // leave a sliver (vertices microns apart that STL tools merge into open edges).
+  const cutEdges: number[] = [];
+  for (const g of geoms) {
+    for (const th of [g.thetaOuter, g.thetaInner]) {
+      if (th !== null) cutEdges.push(norm2pi(g.cutAngle + th), norm2pi(g.cutAngle - th));
+    }
+    if (g.cutType === 'chord') cutEdges.push(norm2pi(g.cutAngle + Math.PI));
+  }
+  for (let i = 0; i < nFill; i++) {
+    const ang = (TAU * i) / nFill;
+    // angle 0 must stay: each ring is swept from it round to 2π
+    if (i > 0 && cutEdges.some((e) => angDist(e, ang) < 1e-3)) continue;
+    pushUniqueAngle(baseAngles, ang);
+  }
 
   const zs: number[] = [0, totalLength];
   for (const g of geoms) zs.push(g.z0, g.z1);
@@ -331,7 +413,13 @@ export function buildTubeMesh(
 
   const ringAngles: number[][] = [];
   const exactTop = !!(opts.omitTopCap && opts.extraTopAngles && opts.extraTopAngles.length >= 3 && bandActive[bandActive.length - 1]?.length === 0);
+  // Exact bottom ring: a mounting-hole collar is stitched below z = 0 of this mesh.
+  const exactBottom = !!(opts.omitBottomCap && opts.extraBottomAngles && opts.extraBottomAngles.length >= 3 && bandActive[0]?.length === 0);
   for (let zi = 0; zi < zStations.length; zi++) {
+    if (exactBottom && zi === 0) {
+      ringAngles.push(opts.extraBottomAngles!.slice().sort((p, q) => p - q));
+      continue;
+    }
     if (exactTop && zi === zStations.length - 1) {
       const top = opts.extraTopAngles!.slice().sort((p, q) => p - q);
       ringAngles.push(top);
@@ -380,11 +468,12 @@ export function buildTubeMesh(
     const botRing = ringAngles[zi];
     const topRing = ringAngles[zi + 1];
 
-    if (exactTop && zi === zStations.length - 2) {
-      // Periodic solid band matching the exact collar angles at z = totalLength
-      const B = botRing.slice(0, -1);
+    if ((exactTop && zi === zStations.length - 2) || (exactBottom && zi === 0)) {
+      // Periodic solid band matching exact collar angles at the tube end(s)
+      const strip = (ring: number[]) => (ring.length && ring[ring.length - 1] >= TAU - 1e-9 ? ring.slice(0, -1) : ring.slice());
+      const B = strip(botRing);
       B.push(B[0] + TAU);
-      const T = topRing.slice();
+      const T = strip(topRing);
       T.push(T[0] + TAU);
       const emitPeriodic = (radius: number, normalSign: 1 | -1) => {
         let ib = 0;
@@ -600,14 +689,47 @@ export function buildTubeMesh(
       b.addPolygon(outerPts, z, { x: 0, y: 0, z: hintZ });
     };
 
-    if (g.z0 > 1e-9) emitCapAt(g.z0, ringAngles[iz0], 1);
-    if (g.z1 < totalLength - 1e-9) emitCapAt(g.z1, ringAngles[iz1], -1);
+    if (g.capLo !== false && g.z0 > 1e-9) emitCapAt(g.z0, ringAngles[iz0], 1);
+    if (g.capHi !== false && g.z1 < totalLength - 1e-9) emitCapAt(g.z1, ringAngles[iz1], -1);
+  }
+
+  // Rounded windows: where two stacked steps meet, the change in width leaves an annular
+  // sector on each side. It faces the void: +z if the step above is wider, −z if narrower.
+  const groups = new Map<number, NotchGeom[]>();
+  for (const g of geoms) {
+    if (!g.group) continue;
+    const list = groups.get(g.group) ?? [];
+    list.push(g);
+    groups.set(g.group, list);
+  }
+  for (const list of groups.values()) {
+    list.sort((p, q) => p.z0 - q.z0);
+    for (let j = 0; j + 1 < list.length; j++) {
+      const lo = list[j];
+      const hi = list[j + 1];
+      if (Math.abs(hi.z0 - lo.z1) > 1e-6) continue;
+      const tA = lo.thetaOuter;
+      const tB = hi.thetaOuter;
+      if (Math.abs(tB - tA) < 1e-9) continue;
+      const z = lo.z1;
+      const ring = ringAngles[zStationIndex(z)];
+      const tMin = Math.min(tA, tB);
+      const tMax = Math.max(tA, tB);
+      const hintZ: 1 | -1 = tB > tA ? 1 : -1;
+      for (const start of [lo.cutAngle + tMin, lo.cutAngle - tMax]) {
+        const angs = pickArc(ring, start, tMax - tMin);
+        if (angs.length < 2) continue;
+        const outerPts = angs.map((ang) => ({ x: R * Math.cos(ang), y: R * Math.sin(ang) }));
+        const innerPts = angs.slice().reverse().map((ang) => ({ x: a * Math.cos(ang), y: a * Math.sin(ang) }));
+        b.addPolygon([...outerPts, ...innerPts], z, { x: 0, y: 0, z: hintZ });
+      }
+    }
   }
 
   // Tube end annuli (respecting cuts touching the tube ends and omitTopCap)
-  const endDefs: { z: number; sign: -1 | 1; ring: number[]; band: number }[] = [
-    { z: 0, sign: -1, ring: ringAngles[0], band: 0 },
-  ];
+  const endDefs: { z: number; sign: -1 | 1; ring: number[]; band: number }[] = opts.omitBottomCap
+    ? []
+    : [{ z: 0, sign: -1, ring: ringAngles[0], band: 0 }];
   if (!opts.omitTopCap) {
     endDefs.push({
       z: totalLength,
@@ -640,6 +762,19 @@ export function buildTubeMesh(
   }
 
   return b.finish();
+}
+
+/** Signed volume of a closed triangle mesh, mm³ (positive with outward winding). */
+export function meshVolume(mesh: { positions: number[]; triangles: number[] }): number {
+  const P = mesh.positions;
+  let v = 0;
+  for (let t = 0; t < mesh.triangles.length; t += 3) {
+    const ia = mesh.triangles[t] * 3, ib = mesh.triangles[t + 1] * 3, ic = mesh.triangles[t + 2] * 3;
+    v += (P[ia] * (P[ib + 1] * P[ic + 2] - P[ib + 2] * P[ic + 1])
+      - P[ia + 1] * (P[ib] * P[ic + 2] - P[ib + 2] * P[ic])
+      + P[ia + 2] * (P[ib] * P[ic + 1] - P[ib + 1] * P[ic])) / 6;
+  }
+  return v;
 }
 
 export interface StlEntry {

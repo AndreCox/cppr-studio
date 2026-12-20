@@ -1,7 +1,17 @@
 import { sectionProps } from '../geometry/section';
-import { buildTubeMesh, meshToStlBinary, meshesToStlBinary, type Mesh, type MeshNotch } from './tubeMesh';
+import { buildTubeMesh, meshToStlBinary, meshVolume, meshesToStlBinary, type Mesh, type MeshNotch } from './tubeMesh';
 import { transmissionDesign } from './transmission';
-import { buildTipExtension, getTipCollarAngles, mergeMeshes, resolveTipFeature } from './tipFeature';
+import {
+  baseCollarAngles,
+  buildBaseCollar,
+  buildTipExtension,
+  getTipCollarAngles,
+  mergeMeshes,
+  resolveBaseHole,
+  resolveTipFeature,
+  type ResolvedBaseHole,
+} from './tipFeature';
+import type { CutType } from '../types';
 import type { SegmentConfig, SegmentResult } from '../types';
 
 const TAU = Math.PI * 2;
@@ -23,6 +33,44 @@ export interface TubeBuild {
   id: number;
   /** Actual cut list in the tube's local z coordinate, for the CAD STEP export. */
   cuts: MeshNotch[];
+  /** Proximal mounting cross-pin hole, if enabled on this tube and it fits. */
+  baseHole?: ResolvedBaseHole | null;
+}
+
+/** z of the first cut on a tube (Infinity if uncut). */
+export const firstCutZ = (cuts: { zCenter: number; h: number }[]): number =>
+  cuts.reduce((m, c) => Math.min(m, c.zCenter - c.h / 2), Infinity);
+
+/**
+ * Tube mesh with an optional proximal mounting-hole collar over [0, collarLength]: the body
+ * is meshed from collarLength up with an exact bottom ring and stitched to the collar.
+ */
+function tubeMeshWithBase(
+  geom: { od: number; id: number },
+  cutType: CutType,
+  notches: MeshNotch[],
+  totalLength: number,
+  topOpts: { omitTopCap?: boolean; extraTopAngles?: number[] },
+  base: ResolvedBaseHole | null,
+): Mesh {
+  if (!base) return buildTubeMesh(geom, cutType, notches, totalLength, topOpts);
+  const L = base.collarEnd;
+  const ring = baseCollarAngles(base, geom);
+  let merged = buildBaseCollar(base, geom);
+  if (base.collarStart > 1e-9) {
+    // plain solid tube from the proximal end up to the collar
+    merged = mergeMeshes(buildTubeMesh(geom, cutType, [], base.collarStart, { omitTopCap: true, extraTopAngles: ring }), merged);
+  }
+  const body = buildTubeMesh(
+    geom,
+    cutType,
+    notches.map((n) => ({ ...n, zCenter: n.zCenter - L })),
+    totalLength - L,
+    { ...topOpts, omitBottomCap: true, extraBottomAngles: ring },
+  );
+  for (let i = 2; i < body.positions.length; i += 3) body.positions[i] += L;
+  merged = mergeMeshes(merged, body);
+  return { ...merged, volume: meshVolume(merged) };
 }
 
 export interface SegmentFab {
@@ -60,6 +108,7 @@ function transmissionMeshNotches(
     g: (radius * c.angleSpan) / 2,
     cutAngle: c.angleCenter,
     cutType: 'radial' as const,
+    ...((c.cornerRadius ?? 0) > 0 ? { cornerRadius: c.cornerRadius } : {}),
   }));
 }
 
@@ -87,6 +136,11 @@ export function buildSegmentTubes(
   const outerGeom = { od: cfg.outerTube.od, id: cfg.outerTube.od - 2 * cfg.outerTube.wall };
   const innerGeom = { od: cfg.innerTube.od, id: cfg.innerTube.od - 2 * cfg.innerTube.wall };
 
+  // Rounded notch corners (radial cuts; g is the half arc on the outer surface).
+  const notchRound = (h: number, g: number): { cornerRadius?: number } => {
+    const rc = Math.min(Math.max(0, cfg.notchCornerRadius ?? 0), h / 2, g);
+    return cfg.cutType === 'radial' && rc > 1e-6 ? { cornerRadius: rc } : {};
+  };
   const outerNotches: MeshNotch[] = res.notches
     .filter((n) => n.gOuter > 1e-6)
     .map((n) => ({
@@ -95,6 +149,7 @@ export function buildSegmentTubes(
       g: n.gOuter,
       cutAngle: norm2pi(n.phiOuter - Math.PI),
       cutType: cfg.cutType,
+      ...notchRound(n.h, n.gOuter),
     }));
   const innerNotches: MeshNotch[] = res.notches
     .filter((n) => n.gInner > 1e-6)
@@ -104,6 +159,7 @@ export function buildSegmentTubes(
       g: n.gInner,
       cutAngle: norm2pi(n.phiInner - Math.PI),
       cutType: cfg.cutType,
+      ...notchRound(n.h, n.gInner),
     }));
 
   // transmissionMeshNotches returns [] when that tube's effective pattern is solid
@@ -119,14 +175,21 @@ export function buildSegmentTubes(
   const outerCollarAngles = outerTipResolved ? getTipCollarAngles(cfg, outerGeom, outerTotalLength) : [];
   const innerCollarAngles = innerTipResolved ? getTipCollarAngles(cfg, innerGeom, innerTotalLength) : [];
 
-  const outerBase = buildTubeMesh(outerGeom, cfg.cutType, [...outerNotches, ...outerTx], outerTotalLength, {
+  // The mounting hole is only meaningful on the full tube (its real proximal end).
+  const outerBaseHole = fullTube
+    ? resolveBaseHole(cfg, 'outer', firstCutZ([...outerNotches, ...outerTx]), outerTotalLength)
+    : null;
+  const innerBaseHole = fullTube
+    ? resolveBaseHole(cfg, 'inner', firstCutZ([...innerNotches, ...innerTx]), innerTotalLength)
+    : null;
+  const outerBase = tubeMeshWithBase(outerGeom, cfg.cutType, [...outerNotches, ...outerTx], outerTotalLength, {
     omitTopCap: !!outerTipResolved,
     extraTopAngles: outerCollarAngles,
-  });
-  const innerBase = buildTubeMesh(innerGeom, cfg.cutType, [...innerNotches, ...innerTx], innerTotalLength, {
+  }, outerBaseHole);
+  const innerBase = tubeMeshWithBase(innerGeom, cfg.cutType, [...innerNotches, ...innerTx], innerTotalLength, {
     omitTopCap: !!innerTipResolved,
     extraTopAngles: innerCollarAngles,
-  });
+  }, innerBaseHole);
   const outerExt = outerTipResolved
     ? buildTipExtension(cfg, outerGeom, outerTotalLength, { omitBottomCap: true })
     : null;
@@ -149,6 +212,7 @@ export function buildSegmentTubes(
       od: outerGeom.od,
       id: outerGeom.id,
       cuts: [...outerNotches, ...outerTx],
+      baseHole: outerBaseHole,
     },
     inner: {
       label: `${cfg.name} · inner tube${innerExtension > 0 ? ` (+${innerExtension} mm handle)` : ''}`,
@@ -160,6 +224,7 @@ export function buildSegmentTubes(
       od: innerGeom.od,
       id: innerGeom.id,
       cuts: [...innerNotches, ...innerTx],
+      baseHole: innerBaseHole,
     },
     activeStart,
     outerActiveStart,

@@ -6,6 +6,7 @@ import {
   patternCutCount,
   patternToDxf,
   patternToSvg,
+  regionOutline,
   unrolledHolePolygons,
 } from '../core/fab/patterns';
 import { downloadText, slugify } from '../lib/files';
@@ -142,6 +143,17 @@ export function PatternView({ cfg, res, onToast }: Props) {
             const y0 = -Math.min(circ, r.u1);
             const h = Math.min(circ, r.u1) - Math.max(0, r.u0);
             if (h <= 0) return null;
+            if ((r.cornerRadius ?? 0) > 1e-6) {
+              return (
+                <polygon
+                  key={i}
+                  points={regionOutline(r).map((pt) => `${pt.z.toFixed(3)},${(-pt.u).toFixed(3)}`).join(' ')}
+                  className={r.kind === 'notch' ? 'cut' : 'tx'}
+                >
+                  <title>{`Transmission oval cutout · z ${r.z0.toFixed(2)}–${r.z1.toFixed(2)} mm · corner radius ${(r.cornerRadius ?? 0).toFixed(2)} mm`}</title>
+                </polygon>
+              );
+            }
             return (
               <rect
                 key={i}

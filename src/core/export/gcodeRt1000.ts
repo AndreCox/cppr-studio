@@ -287,6 +287,33 @@ function rectCut(
   y1 = round4(y1);
   // pierce mid-way along the first circumferential edge, not at a corner
   const ym = round4((y0 + y1) / 2);
+  // Rounded (oval / stadium) window: the kerf-compensated path is the same outline offset
+  // inwards, so the fillet radius shrinks by the compensation. One closed path of lines and
+  // clockwise arcs, with no sharp corners for the beam to dwell on.
+  const rPath = Math.min(Math.max(0, (c.cornerRadius ?? 0) - comp), (x1 - x0) / 2, (y1 - y0) / 2);
+  if (rPath > 1e-3) {
+    const r = round4(rPath);
+    const moves: Move[] = [];
+    let cur: Pt = { x: x0, y: ym };
+    const line = (x: number, y: number) => {
+      if (Math.hypot(x - cur.x, y - cur.y) > 1e-4) moves.push({ kind: 'line', x, y });
+      cur = { x, y };
+    };
+    const arc = (x: number, y: number, cx: number, cy: number) => {
+      moves.push({ kind: 'arc', x, y, cx, cy, cw: true });
+      cur = { x, y };
+    };
+    line(x0, y1 - r);
+    arc(x0 + r, y1, x0 + r, y1 - r);
+    line(x1 - r, y1);
+    arc(x1, y1 - r, x1 - r, y1 - r);
+    line(x1, y0 + r);
+    arc(x1 - r, y0, x1 - r, y0 + r);
+    line(x0 + r, y0);
+    arc(x0, y0 + r, x0 + r, y0 + r);
+    line(x0, ym);
+    return { cut: { label, kind, start: { x: x0, y: ym }, moves } };
+  }
   return {
     cut: {
       label,

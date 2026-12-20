@@ -35,6 +35,23 @@ export interface TubeSpec {
   materialId: string;
 }
 
+/**
+ * Diametric cross-pin hole near the proximal end of the transmission tube(s), for mounting
+ * the shaft in a gearbox or drive coupling. It sits in the solid tube before the first cut;
+ * unlike the tip pin it adds no length.
+ */
+export interface BaseHoleConfig {
+  enabled: boolean;
+  /** Which tube(s) get the hole */
+  tubes: 'outer' | 'inner' | 'both';
+  /** Hole diameter, mm */
+  holeDiameter: number;
+  /** Hole centre distance from each tube's proximal end, mm */
+  holeDistance: number;
+  /** Clocking angle of the hole around the tube, deg (same convention as the tip pin) */
+  angleDeg: number;
+}
+
 export interface TipFeatureConfig {
   /** Add a short solid-wall tube extension and cross-pin hole at the distal tips */
   enabled: boolean;
@@ -48,7 +65,32 @@ export interface TipFeatureConfig {
   angleDeg: number;
 }
 
-export type TransmissionPattern = 'solid' | 'brickwork' | 'discrete';
+/**
+ * Transmission patterns. 'cardan_oval' is a monolithic Cardan (universal-joint) shaft: rings
+ * of two opposing rounded (stadium) cutouts that leave two flexure hinges 180° apart,
+ * each ring rotated by the riffle angle (90° by default) from the last.
+ */
+export type TransmissionPattern = 'solid' | 'brickwork' | 'discrete' | 'planar' | 'cardan_oval';
+
+/**
+ * Planar transmission notches: pairs of large opposing windows that leave two thin
+ * axial posts on the neutral axis. The tube bends easily in one plane (the plane of
+ * the upstream section it runs through) and stays stiff axially and out of plane,
+ * with a few large cuts instead of hundreds of slots.
+ */
+export interface PlanarTransmission {
+  /** Axial spacing between notch pairs, mm */
+  pitch: number;
+  /** Axial length of each window (the flexure post length), mm */
+  windowLength: number;
+  /** Width of each of the two posts, measured on the outer surface, mm */
+  postWidth: number;
+  /**
+   * Bending-plane angle(s) in this section's tube frame, deg. Windows are centred on
+   * θ and θ + 180°. With several planes, successive notch pairs cycle through them.
+   */
+  planesDeg: number[];
+}
 
 export interface TransmissionCoupler {
   /** Add a solid proximal end section to the selected tube(s). */
@@ -86,6 +128,14 @@ export interface TransmissionConfig {
   riffleDeg: number;
   /** Largest curvature the transmission must accommodate, 1/mm */
   maxCurvature: number;
+  /**
+   * Orthogonal-oval cutouts: fillet radius of the cutout corners on the unrolled outer
+   * surface, mm. 0 = auto (kerf / 2, a full stadium). Always clamped to kerf / 2 and half
+   * the cutout arc length.
+   */
+  cornerRadius: number;
+  /** Planar-notch pattern settings (used when a tube's pattern is 'planar') */
+  planar: PlanarTransmission;
 }
 
 export type ShapePreset =
@@ -141,6 +191,8 @@ export interface SegmentConfig {
   outerExtension: number;
   /** Optional tip collar with a diametric cross-pin hole at both distal tips */
   tipFeature: TipFeatureConfig;
+  /** Optional mounting cross-pin hole near the proximal end of the transmission tube(s) */
+  baseHole: BaseHoleConfig;
   cutType: CutType;
   shape: ShapeSpec;
   /** direct = curvature sampled from desired curve; sequential = paper's normal-error fit */
@@ -150,6 +202,12 @@ export interface SegmentConfig {
   safetyFactor: number;
   /** Minimum remaining backbone width after the deepest cut, mm */
   minBackbone: number;
+  /**
+   * Fillet radius at the four corners of each active notch window on the unrolled outer
+   * surface, mm (0 = sharp). Rounds the backbone roots, where bending stress peaks, and stops
+   * the laser dwelling there. Clamped to half the notch length and half its arc width.
+   */
+  notchCornerRadius?: number;
   /** Hard cap on notch depth as a fraction of OD */
   maxDepthFrac: number;
   /** Remove the first notch from the model for negative actuation */

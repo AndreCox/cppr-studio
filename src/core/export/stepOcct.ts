@@ -1,5 +1,5 @@
 import type { SegmentFab } from '../fab/build';
-import type { MeshNotch } from '../fab/tubeMesh';
+import { expandRoundedNotch, type MeshNotch } from '../fab/tubeMesh';
 import { resolveTipFeature } from '../fab/tipFeature';
 import type { SegmentConfig, SegmentResult, TipFeatureConfig } from '../types';
 
@@ -25,6 +25,8 @@ export interface StepTubeInput {
   length: number;
   cuts: StepCut[];
   tip?: StepTip;
+  /** Further diametric cross-pin holes with explicit holeZ (e.g. the proximal mounting hole). */
+  extraHoles?: StepTip[];
   /** Optional axial translation in assembly coordinates, mm */
   zOffset?: number;
   /** Optional axial rotation around the tube Z-axis, deg */
@@ -199,7 +201,8 @@ function buildTubeSolid(
   }
 
   const hasTip = !!(tube.tip && tube.tip.holeDiameter > 0);
-  const totalFeatures = Math.max(1, tube.cuts.length + (hasTip ? 1 : 0));
+  const extraHoles = (tube.extraHoles ?? []).filter((h) => h.holeDiameter > 0);
+  const totalFeatures = Math.max(1, tube.cuts.length + (hasTip ? 1 : 0) + extraHoles.length);
   const tools: any[] = [];
   try {
     for (let i = 0; i < tube.cuts.length; i++) {
@@ -208,6 +211,10 @@ function buildTubeSolid(
     }
     if (hasTip && tube.tip) {
       const holeTool = makeTipHoleTool(oc, Ro, L, tube.tip);
+      if (holeTool) tools.push(holeTool);
+    }
+    for (const h of extraHoles) {
+      const holeTool = makeTipHoleTool(oc, Ro, L, h);
       if (holeTool) tools.push(holeTool);
     }
     if (tools.length > 0) {
@@ -293,7 +300,7 @@ export function buildDetailedStep(
 ): Uint8Array {
   const built: { name: string; shape: any }[] = [];
   const total = tubes.reduce(
-    (sum, t) => sum + t.cuts.length + (t.tip && t.tip.holeDiameter > 0 ? 1 : 0),
+    (sum, t) => sum + t.cuts.length + (t.tip && t.tip.holeDiameter > 0 ? 1 : 0) + (t.extraHoles?.length ?? 0),
     0,
   );
   let done = 0;
@@ -307,7 +314,7 @@ export function buildDetailedStep(
 
   try {
     for (const tube of tubes) {
-      const count = tube.cuts.length + (tube.tip && tube.tip.holeDiameter > 0 ? 1 : 0);
+      const count = tube.cuts.length + (tube.tip && tube.tip.holeDiameter > 0 ? 1 : 0) + (tube.extraHoles?.length ?? 0);
       const shape = buildTubeSolid(oc, tube, (d) => {
         onProgress?.(done + d, Math.max(1, total));
       });
@@ -352,7 +359,14 @@ export function buildDetailedStep(
 
 export function tubeToStepInput(
   name: string,
-  tube: { od: number; id: number; totalLength: number; tipExtension?: number; cuts: MeshNotch[] },
+  tube: {
+    od: number;
+    id: number;
+    totalLength: number;
+    tipExtension?: number;
+    cuts: MeshNotch[];
+    baseHole?: { holeDiameter: number; zH: number; angleDeg: number } | null;
+  },
   tip?: TipFeatureConfig | StepTip,
   zOffset = 0,
   rollDeg = 0,
@@ -378,7 +392,8 @@ export function tubeToStepInput(
     od: tube.od,
     id: tube.id,
     length: tube.totalLength,
-    cuts: tube.cuts.map((c) => ({
+    // Rounded (oval) windows become stacks of exact radial sectors that boolean cleanly.
+    cuts: tube.cuts.flatMap((n) => expandRoundedNotch(n, 8)).map((c) => ({
       z: c.zCenter,
       h: c.h,
       g: c.g,
@@ -386,6 +401,9 @@ export function tubeToStepInput(
       cutType: c.cutType ?? 'radial',
     })),
     tip: stepTip,
+    ...(tube.baseHole
+      ? { extraHoles: [{ holeDiameter: tube.baseHole.holeDiameter, holeZ: tube.baseHole.zH, angleDeg: tube.baseHole.angleDeg }] }
+      : {}),
     zOffset,
     rollDeg,
   };

@@ -82,6 +82,11 @@ export function getTipCollarAngles(
 ): number[] {
   const res = resolveTipFeature(cfg.tipFeature, tube, tipZ);
   if (!res) return [];
+  return crossPinCollarAngles(res, tube);
+}
+
+/** Angular stations of a cross-pin collar's end rings (independent of z). */
+export function crossPinCollarAngles(res: ResolvedTipFeature, tube: { od: number; id: number }): number[] {
   const { phiBox } = collarPartition(res, tube);
   const theta0 = res.angleRad;
   const localAngles: number[] = [];
@@ -168,6 +173,15 @@ export function buildTipExtension(
 ): Mesh | null {
   const res = resolveTipFeature(cfg.tipFeature, tube, tipZ);
   if (!res) return null;
+  return buildCrossPinCollar(res, tube, opts);
+}
+
+/** Cross-pin collar mesh over [res.z0, res.z1] with the hole at res.zH. */
+function buildCrossPinCollar(
+  res: ResolvedTipFeature,
+  tube: { od: number; id: number },
+  opts: { omitBottomCap?: boolean; omitTopCap?: boolean } = {},
+): Mesh {
 
   const { R, a, rMesh, phiBox } = collarPartition(res, tube);
   const { z0, z1, zH, angleRad: theta0 } = res;
@@ -306,8 +320,10 @@ export function buildTipExtension(
   }
 
   // End annuli (top always; bottom only when standalone, omitted when stitched to base tube)
-  const capAngles = getTipCollarAngles(cfg, tube, tipZ);
-  const rings: [number, number][] = opts.omitBottomCap ? [[z1, 1]] : [[z0, -1], [z1, 1]];
+  const capAngles = crossPinCollarAngles(res, tube);
+  const rings: [number, number][] = [];
+  if (!opts.omitBottomCap) rings.push([z0, -1]);
+  if (!opts.omitTopCap) rings.push([z1, 1]);
   for (const [zc, sign] of rings) {
     const hint = { x: 0, y: 0, z: sign };
     for (let i = 0; i < capAngles.length; i++) {
@@ -324,6 +340,78 @@ export function buildTipExtension(
   }
 
   return b.finish();
+}
+
+export interface ResolvedBaseHole {
+  holeDiameter: number;
+  /** hole centre distance from the proximal end (z = 0), mm */
+  holeDistance: number;
+  angleDeg: number;
+  angleRad: number;
+  /** hole centre z, mm (= holeDistance) */
+  zH: number;
+  /** solid collar mesh built around the hole: z ∈ [collarStart, collarEnd] */
+  collarStart: number;
+  collarEnd: number;
+}
+
+/**
+ * Mounting cross-pin hole near the proximal end (z = 0) of one tube, or null when it is off,
+ * not on this tube, or does not fit in the solid tube before the first cut (`firstCutZ`)
+ * and within the tube length.
+ */
+export function resolveBaseHole(
+  cfg: SegmentConfig,
+  tube: 'outer' | 'inner',
+  firstCutZ = Infinity,
+  tubeLength = Infinity,
+): ResolvedBaseHole | null {
+  const bh = cfg.baseHole;
+  if (!bh?.enabled) return null;
+  if (bh.tubes !== 'both' && bh.tubes !== tube) return null;
+  const holeDiameter = clamp(bh.holeDiameter, 0.3, 8);
+  const r = holeDiameter / 2;
+  const holeDistance = Math.max(r + 0.4, bh.holeDistance);
+  const limit = Math.min(firstCutZ, tubeLength);
+  if (holeDistance + r + 0.1 > limit) return null;
+  return {
+    holeDiameter,
+    holeDistance,
+    angleDeg: bh.angleDeg,
+    angleRad: (bh.angleDeg * Math.PI) / 180,
+    zH: holeDistance,
+    collarStart: Math.max(0, holeDistance - r - 0.6),
+    collarEnd: Math.min(holeDistance + r + 0.6, limit),
+  };
+}
+
+/** The base hole as a tip-style collar spec over [collarStart, collarEnd]. */
+function baseAsCollar(res: ResolvedBaseHole): ResolvedTipFeature {
+  return {
+    enabled: true,
+    extension: res.collarEnd - res.collarStart,
+    holeDiameter: res.holeDiameter,
+    holeDistance: res.collarEnd - res.zH,
+    angleDeg: res.angleDeg,
+    angleRad: res.angleRad,
+    z0: res.collarStart,
+    z1: res.collarEnd,
+    zH: res.zH,
+  };
+}
+
+/** End-ring angles of the base collar (both ends), for stitching the tube mesh to it. */
+export function baseCollarAngles(res: ResolvedBaseHole, tube: { od: number; id: number }): number[] {
+  return crossPinCollarAngles(baseAsCollar(res), tube);
+}
+
+/**
+ * Short solid collar over [collarStart, collarEnd] with the mounting hole at zH. Its top is
+ * open (the tube body is stitched on); its bottom is the tube's proximal end face when
+ * collarStart = 0, otherwise open too (a plain tube piece is stitched below).
+ */
+export function buildBaseCollar(res: ResolvedBaseHole, tube: { od: number; id: number }): Mesh {
+  return buildCrossPinCollar(baseAsCollar(res), tube, { omitTopCap: true, omitBottomCap: res.collarStart > 1e-9 });
 }
 
 export function mergeMeshes(a: Mesh, b: Mesh): Mesh {

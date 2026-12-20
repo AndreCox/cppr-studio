@@ -1,9 +1,11 @@
 import type {
+  PlanarTransmission,
   Project,
   ProjectSettings,
   SegmentConfig,
   ShapeSpec,
   TipFeatureConfig,
+  BaseHoleConfig,
   TransmissionConfig,
   TubeSpec,
 } from './types';
@@ -34,6 +36,23 @@ export const defaultTransmission = (): TransmissionConfig => ({
   gap: 0,
   riffleDeg: 68.75,
   maxCurvature: 0.02,
+  cornerRadius: 0,
+  planar: defaultPlanarTransmission(),
+});
+
+export const defaultPlanarTransmission = (): PlanarTransmission => ({
+  pitch: 8,
+  windowLength: 2.6,
+  postWidth: 0.5,
+  planesDeg: [0],
+});
+
+export const defaultBaseHole = (): BaseHoleConfig => ({
+  enabled: false,
+  tubes: 'both',
+  holeDiameter: 2.0,
+  holeDistance: 4.0,
+  angleDeg: 90,
 });
 
 export const defaultTipFeature = (): TipFeatureConfig => ({
@@ -65,6 +84,7 @@ export function makeSegment(overrides: Partial<SegmentConfig> = {}): SegmentConf
     innerExtension: 0,
     outerExtension: 0,
     tipFeature: defaultTipFeature(),
+    baseHole: defaultBaseHole(),
     cutType: 'chord',
     shape: defaultShape('sCurve', 0.042),
     fitMode: 'sequential',
@@ -253,6 +273,7 @@ export function cloneSegment(s: SegmentConfig, name?: string): SegmentConfig {
       coupler: s.transmission.coupler
         ? { ...s.transmission.coupler }
         : { enabled: false, tubes: 'outer', length: 0 },
+      planar: { ...s.transmission.planar, planesDeg: [...(s.transmission.planar?.planesDeg ?? [0])] },
     },
     ...(s.customNotches
       ? {
@@ -264,5 +285,6 @@ export function cloneSegment(s: SegmentConfig, name?: string): SegmentConfig {
         }
       : {}),
     tipFeature: { ...s.tipFeature },
+    baseHole: { ...s.baseHole },
   };
 }

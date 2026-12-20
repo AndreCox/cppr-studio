@@ -20,7 +20,8 @@ import {
 } from '../model/mechanics';
 import { findMaterial } from '../materials';
 import { resolveTipFeature } from '../fab/tipFeature';
-import { transmissionDesign } from '../fab/transmission';
+import { effectiveTransmissionPattern, transmissionDesign } from '../fab/transmission';
+import { estimateTransmissionStiffness } from '../fab/transmissionOpt';
 import type {
   Material,
   NotchResult,
@@ -660,7 +661,19 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
     const txI = transmissionDesign(cfg, 'inner');
     const minF = Math.min(txO.meta.minFeature || 99, txI.meta.minFeature || 99);
     const txSummary = txO.meta.segments > 0 ? txO : txI;
-    if (txSummary.meta.segments > 0) {
+    if (txSummary.meta.segments > 0 && txSummary.meta.pattern === 'cardan_oval') {
+      info.push(
+        `Transmission: ${txSummary.meta.segments} orthogonal oval rings (${txSummary.meta.slotCount} cutouts) every ` +
+          `${txSummary.meta.pitch.toFixed(2)} mm, ${txSummary.meta.kerf.toFixed(2)} mm tall, ${txSummary.meta.postDeg.toFixed(1)}° hinges, ` +
+          `${cfg.transmission.riffleDeg.toFixed(1)}° riffle, min feature ${minF.toFixed(2)} mm.`,
+      );
+    } else if (txSummary.meta.segments > 0 && txSummary.meta.pattern === 'planar') {
+      info.push(
+        `Transmission: ${txSummary.meta.segments} planar notch pairs (${txSummary.meta.slotCount} windows) every ` +
+          `${txSummary.meta.pitch.toFixed(1)} mm, ${txSummary.meta.segmentLength.toFixed(1)} mm windows, ` +
+          `${txSummary.meta.postDeg.toFixed(1)}° posts, min feature ${minF.toFixed(2)} mm.`,
+      );
+    } else if (txSummary.meta.segments > 0) {
       info.push(
         `Transmission: ${txSummary.meta.segments} bending segments × ${txSummary.meta.levels} rows × ` +
           `${txSummary.meta.slotsPerRev} slots/rev, ${txSummary.meta.slotAngleDeg.toFixed(0)}° slots, ` +
@@ -670,6 +683,37 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
     }
     for (const note of [...txO.notes, ...txI.notes]) {
       if (!info.includes(note)) info.push(note);
+    }
+    // Orthogonal oval fabrication checks: hinge and ring widths against the minimum
+    // backbone, and hinge strain at the required path curvature against the strain limit.
+    for (const [tube, design, spec, mat, allow] of [
+      ['outer', txO, cfg.outerTube, matO, (cfg.strainLimitOverride ?? matO.strainLimit) / cfg.safetyFactor],
+      ['inner', txI, cfg.innerTube, matI, (cfg.strainLimitOverride ?? matI.strainLimit) / cfg.safetyFactor],
+    ] as const) {
+      if (effectiveTransmissionPattern(cfg, tube) !== 'cardan_oval' || design.meta.segments === 0) continue;
+      const rMean = (spec.od - spec.wall) / 2;
+      const hinge = rMean * design.meta.postDeg * (Math.PI / 180);
+      const ringW = design.meta.pitch - design.meta.kerf;
+      if (hinge < cfg.minBackbone - 1e-9) {
+        warnings.push(
+          `Orthogonal oval ${tube} transmission: hinges are ${hinge.toFixed(2)} mm wide at mid-wall, below the ` +
+            `${cfg.minBackbone.toFixed(2)} mm minimum backbone. Increase the separation angle.`,
+        );
+      }
+      if (ringW < cfg.minBackbone - 1e-9) {
+        warnings.push(
+          `Orthogonal oval ${tube} transmission: solid rings are ${ringW.toFixed(2)} mm (pitch − kerf), below the ` +
+            `${cfg.minBackbone.toFixed(2)} mm minimum backbone. Increase the pitch or reduce the kerf.`,
+        );
+      }
+      const st = estimateTransmissionStiffness(cfg, tube, mat);
+      if (!st.invalid && st.peakStrain > allow + 1e-12) {
+        warnings.push(
+          `Orthogonal oval ${tube} transmission: hinge strain ${(st.peakStrain * 100).toFixed(2)}% at ` +
+            `${(cfg.transmission.maxCurvature * 1000).toFixed(0)} 1/m exceeds the ${(allow * 100).toFixed(2)}% strain limit. ` +
+            'Reduce the separation angle (thinner hinges strain less) or increase the kerf.',
+        );
+      }
     }
   }
   if (cfg.tipFeature?.enabled && cfg.tipFeature.holeDiameter >= inner.id * 0.9) {

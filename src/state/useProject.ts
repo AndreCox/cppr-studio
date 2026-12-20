@@ -1,10 +1,45 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { CustomNotchSchedule, Project, TipFeatureConfig } from '../core/types';
+import type { BaseHoleConfig, CustomNotchSchedule, PlanarTransmission, Project, TipFeatureConfig } from '../core/types';
 import { cloneMaterials } from '../core/materials';
-import { PRINTED_DEMO, defaultSettings, defaultTransmission } from '../core/defaults';
+import { PRINTED_DEMO, defaultBaseHole, defaultPlanarTransmission, defaultSettings, defaultTransmission } from '../core/defaults';
 
 const KEY = 'cppr-studio.project.v1';
 const HISTORY_LIMIT = 60;
+
+/** Orthogonal-oval corner radius: older files omit it; anything non-finite or negative means auto (0). */
+function normalizeCornerRadius(raw: unknown): number {
+  return typeof raw === 'number' && Number.isFinite(raw) && raw > 0 ? raw : 0;
+}
+
+/** Mounting hole: older files omit it (off); keep valid saved values, default the rest. */
+function normalizeBaseHole(raw: unknown): BaseHoleConfig {
+  const d = defaultBaseHole();
+  if (!raw || typeof raw !== 'object') return d;
+  const r = raw as Record<string, unknown>;
+  const pos = (v: unknown, fb: number) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : fb);
+  return {
+    enabled: r.enabled === true,
+    tubes: r.tubes === 'outer' || r.tubes === 'inner' || r.tubes === 'both' ? r.tubes : d.tubes,
+    holeDiameter: pos(r.holeDiameter, d.holeDiameter),
+    holeDistance: pos(r.holeDistance, d.holeDistance),
+    angleDeg: typeof r.angleDeg === 'number' && Number.isFinite(r.angleDeg) ? r.angleDeg : d.angleDeg,
+  };
+}
+
+function normalizePlanar(raw: unknown): PlanarTransmission {
+  const d = defaultPlanarTransmission();
+  const p = (raw && typeof raw === 'object' ? raw : {}) as Partial<PlanarTransmission>;
+  const num = (v: unknown, fallback: number) => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : fallback);
+  const planes = Array.isArray(p.planesDeg)
+    ? p.planesDeg.filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+    : [];
+  return {
+    pitch: num(p.pitch, d.pitch),
+    windowLength: num(p.windowLength, d.windowLength),
+    postWidth: num(p.postWidth, d.postWidth),
+    planesDeg: planes.length ? planes : d.planesDeg,
+  };
+}
 
 export function normalizeProject(p: unknown): Project | null {
   if (!p || typeof p !== 'object') return null;
@@ -48,6 +83,8 @@ export function normalizeProject(p: unknown): Project | null {
         ...s,
         innerExtension: s.innerExtension ?? 0,
         outerExtension: s.outerExtension ?? 0,
+        notchCornerRadius: normalizeCornerRadius(s.notchCornerRadius),
+        baseHole: normalizeBaseHole(s.baseHole),
         tipFeature: {
           enabled: false, extension: 6, holeDiameter: 2, holeDistance: 2,
           angleDeg: 90, ...tf,
@@ -57,6 +94,8 @@ export function normalizeProject(p: unknown): Project | null {
           ...(s.transmission ?? {}),
           innerPattern: s.transmission?.innerPattern ?? 'same',
           coupler: { ...defaultTransmission().coupler, ...(s.transmission?.coupler ?? {}) },
+          planar: normalizePlanar(s.transmission?.planar),
+          cornerRadius: normalizeCornerRadius(s.transmission?.cornerRadius),
         },
         customNotches,
       };

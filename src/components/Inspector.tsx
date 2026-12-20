@@ -12,7 +12,14 @@ import type { TipForce, TipStiffnessResult } from '../core/cosserat/stiffness';
 import { findMaterial } from '../core/materials';
 import { PRESET_PROFILES, compileDesiredCurve, waypointsFromCurve } from '../core/geometry/curve';
 import { tubeLengths } from '../core/design/segment';
-import { effectiveTransmissionPattern, transmissionDesign } from '../core/fab/transmission';
+import { buildLaserPatterns } from '../core/fab/patterns';
+import {
+  effectiveTransmissionPattern,
+  planarMisalignmentDeg,
+  planeMod180,
+  transmissionDesign,
+  upstreamBendPlanesDeg,
+} from '../core/fab/transmission';
 import {
   estimateTransmissionStiffness,
   optimizeTransmission,
@@ -91,8 +98,10 @@ export function Inspector({
   const [nameDraft, setNameDraft] = useState(seg.name);
   const [notesDraft, setNotesDraft] = useState(seg.notes ?? '');
   const [optProcess, setOptProcess] = useState<TransmissionProcess>('auto');
-  const [optPattern, setOptPattern] = useState<'discrete' | 'brickwork'>('discrete');
+  const [optPattern, setOptPattern] = useState<'discrete' | 'brickwork' | 'planar'>('discrete');
   const [optTargetEiPct, setOptTargetEiPct] = useState<number>(0);
+  const [optMinFeature, setOptMinFeature] = useState<number>(0);
+  const [optMinGjPct, setOptMinGjPct] = useState<number>(1);
   const [optReport, setOptReport] = useState<TransmissionOptResult | null>(null);
 
   useEffect(() => {
@@ -126,6 +135,8 @@ export function Inspector({
   };
   const setTipPin = (patch: Partial<SegmentConfig['tipFeature']>) =>
     onUpdateSegment((s) => ({ ...s, tipFeature: { ...s.tipFeature, ...patch } }));
+  const setBaseHole = (patch: Partial<SegmentConfig['baseHole']>) =>
+    onUpdateSegment((s) => ({ ...s, baseHole: { ...s.baseHole, ...patch } }));
 
   if (view === 'stiffness') {
     return (
@@ -171,6 +182,28 @@ export function Inspector({
   const stiffOuter = estimateTransmissionStiffness(seg, 'outer', matOuter);
   const stiffInner = estimateTransmissionStiffness(seg, 'inner', matInner);
   const txStiff = txPrimaryTube === 'outer' ? stiffOuter : stiffInner;
+  const upstreamPlanes = upstreamBendPlanesDeg(project, seg.id);
+  const upstreamPlanesRounded = upstreamPlanes.map((p) => Math.round(p * 10) / 10);
+  const isPlanarTx = txPrimaryPattern === 'planar';
+  const isCardanTx = txPrimaryPattern === 'cardan_oval';
+  // Switching to the orthogonal oval pattern: 90° riffle, two cutouts per ring, and (if the
+  // kerf is still a fine slot value) cutout proportions to start from, scaled to the tube.
+  const withCardanDefaults = (v: string): Partial<SegmentConfig['transmission']> => {
+    if (v !== 'cardan_oval' || outerTxPattern === 'cardan_oval' || innerTxPattern === 'cardan_oval') return {};
+    const od = Math.min(seg.outerTube.od, seg.innerTube.od);
+    const seed = seg.transmission.kerf < 0.2
+      ? { kerf: Math.round(0.28 * od * 100) / 100, pitch: Math.round(0.44 * od * 100) / 100, separationDeg: 10 }
+      : {};
+    return { riffleDeg: 90, cutsPerRev: 2, ...seed };
+  };
+  const planarMisalign =
+    isPlanarTx && upstreamPlanes.length ? planarMisalignmentDeg(seg.transmission.planar, upstreamPlanes) : 0;
+  const setPlanar = (patch: Partial<SegmentConfig['transmission']['planar']>) =>
+    setTx({ planar: { ...seg.transmission.planar, ...patch } });
+  const withPlanarPlanes = (v: string) =>
+    v === 'planar' && upstreamPlanesRounded.length
+      ? { planar: { ...seg.transmission.planar, planesDeg: upstreamPlanesRounded } }
+      : {};
 
   const runTxOptimizer = () => {
     const prevSegRes = index > 0 ? result.segments[index - 1] : undefined;
@@ -181,6 +214,10 @@ export function Inspector({
       pattern: optPattern,
       targetEiStar: optTargetEiPct > 0 ? optTargetEiPct / 100 : null,
       hostEI,
+      planesDeg: upstreamPlanesRounded,
+      minFeature: optMinFeature > 0 ? optMinFeature : null,
+      minGjStar: optMinGjPct / 100,
+      axialLoad: res ? Math.abs(res.tauDesign) : null,
     });
     setOptReport(opt);
     setTx(opt.patch, false);
@@ -727,10 +764,37 @@ export function Inspector({
                     options={[
                       { value: 'discrete', label: 'Discrete asymmetric' },
                       { value: 'brickwork', label: 'Brickwork slots' },
+                      { value: 'planar', label: 'Planar notches (fewest cuts)' },
                     ]}
-                    onChange={(v) => setOptPattern(v as 'discrete' | 'brickwork')}
+                    onChange={(v) => setOptPattern(v as 'discrete' | 'brickwork' | 'planar')}
                   />
                 </div>
+                {optPattern === 'planar' && (
+                  <div className="row2">
+                    <NumberField
+                      label="Min Post (0=auto)"
+                      value={optMinFeature}
+                      unit="mm"
+                      min={0}
+                      max={3}
+                      step={0.05}
+                      precision={2}
+                      tooltip="Narrowest post or ring to cut. Auto: 0.4 mm laser (thinner posts can burn), 0.6 mm SLS, 1.0 mm FDM."
+                      onChange={setOptMinFeature}
+                    />
+                    <NumberField
+                      label="Min Torsion GJ*"
+                      value={optMinGjPct}
+                      unit="%"
+                      min={0}
+                      max={20}
+                      step={0.25}
+                      precision={2}
+                      tooltip="Torsional stiffness floor per tube, % of the solid tube. Lower = fewer, longer notches but a softer twist."
+                      onChange={setOptMinGjPct}
+                    />
+                  </div>
+                )}
                 <div className="row2" style={{ alignItems: 'end' }}>
                   <NumberField
                     label="Max EI* (0=auto)"
@@ -769,8 +833,10 @@ export function Inspector({
                       { value: 'solid', label: 'Solid (rigid)' },
                       { value: 'brickwork', label: 'Brickwork slots' },
                       { value: 'discrete', label: 'Discrete rings' },
+                      { value: 'planar', label: 'Planar notches' },
+                      { value: 'cardan_oval', label: 'Orthogonal oval' },
                     ]}
-                    onChange={(v) => setTx({ pattern: v as TransmissionPattern })}
+                    onChange={(v) => setTx({ pattern: v as TransmissionPattern, ...withPlanarPlanes(v), ...withCardanDefaults(v) })}
                   />
                   <SelectField
                     label="Inner Pattern"
@@ -780,8 +846,10 @@ export function Inspector({
                       { value: 'solid', label: 'Solid (rigid)' },
                       { value: 'brickwork', label: 'Brickwork slots' },
                       { value: 'discrete', label: 'Discrete rings' },
+                      { value: 'planar', label: 'Planar notches' },
+                      { value: 'cardan_oval', label: 'Orthogonal oval' },
                     ]}
-                    onChange={(v) => setTx({ innerPattern: v as 'same' | TransmissionPattern })}
+                    onChange={(v) => setTx({ innerPattern: v as 'same' | TransmissionPattern, ...withPlanarPlanes(v), ...withCardanDefaults(v) })}
                   />
                 </div>
 
@@ -796,19 +864,180 @@ export function Inspector({
                     precision={1}
                     onChange={(v) => setTx({ length: v })}
                   />
-                  <NumberField
-                    label="Kerf Width"
-                    value={seg.transmission.kerf}
-                    unit="mm"
-                    min={0.02}
-                    max={3}
-                    step={0.05}
-                    precision={2}
-                    onChange={(v) => setTx({ kerf: v })}
-                  />
+                  {isPlanarTx ? (
+                    <NumberField
+                      label="Max Path κ"
+                      value={seg.transmission.maxCurvature * 1000}
+                      unit="1/m"
+                      min={0}
+                      max={200}
+                      step={1}
+                      precision={1}
+                      tooltip="Largest curvature of the upstream section the transmission runs through."
+                      onChange={(v) => setTx({ maxCurvature: v / 1000 })}
+                    />
+                  ) : (
+                    <NumberField
+                      label="Kerf Width"
+                      value={seg.transmission.kerf}
+                      unit="mm"
+                      min={0.02}
+                      max={3}
+                      step={0.05}
+                      precision={2}
+                      onChange={(v) => setTx({ kerf: v })}
+                    />
+                  )}
                 </div>
 
-                {anyFlexTx && (
+                {isPlanarTx && (
+                  <>
+                    <div className="row2">
+                      <NumberField
+                        label="Notch Pitch"
+                        value={seg.transmission.planar.pitch}
+                        unit="mm"
+                        min={0.5}
+                        max={40}
+                        step={0.1}
+                        precision={1}
+                        tooltip="Axial spacing between notch pairs."
+                        onChange={(v) => setPlanar({ pitch: v })}
+                      />
+                      <NumberField
+                        label="Window Length"
+                        value={seg.transmission.planar.windowLength}
+                        unit="mm"
+                        min={0.2}
+                        max={30}
+                        step={0.1}
+                        precision={1}
+                        tooltip="Axial length of each window: the length of the flexing posts."
+                        onChange={(v) => setPlanar({ windowLength: v })}
+                      />
+                    </div>
+                    <div className="row2" style={{ alignItems: 'end' }}>
+                      <NumberField
+                        label="Post Width"
+                        value={seg.transmission.planar.postWidth}
+                        unit="mm"
+                        min={0.1}
+                        max={5}
+                        step={0.05}
+                        precision={2}
+                        tooltip="Width of each of the two posts left on the neutral axis, on the outer surface."
+                        onChange={(v) => setPlanar({ postWidth: v })}
+                      />
+                      <NumberField
+                        label="Bend Plane"
+                        value={seg.transmission.planar.planesDeg[0] ?? 0}
+                        unit="deg"
+                        min={-180}
+                        max={360}
+                        step={5}
+                        precision={1}
+                        tooltip="Plane the transmission bends in, in this section's tube frame. Windows are cut at this angle and 180° from it."
+                        onChange={(v) => setPlanar({ planesDeg: [v, ...seg.transmission.planar.planesDeg.slice(1)] })}
+                      />
+                    </div>
+                    <div className="flex gap4" style={{ alignItems: 'center', marginTop: 4 }}>
+                      <span
+                        className="help-text grow"
+                        style={{ color: planarMisalign > 2 ? 'var(--error)' : undefined }}
+                      >
+                        {upstreamPlanes.length
+                          ? `Upstream bend plane ${upstreamPlanes.map((p) => `${p.toFixed(1)}°`).join(' / ')} in this tube's frame` +
+                            (planarMisalign > 2
+                              ? ` · notches are ${planarMisalign.toFixed(0)}° off: they will not bend with it`
+                              : ' · aligned')
+                          : 'No upstream bending section: set the plane by hand.'}
+                        {seg.transmission.planar.planesDeg.length > 1
+                          ? ` · cycling planes ${seg.transmission.planar.planesDeg.map((p) => `${planeMod180(p).toFixed(1)}°`).join(' / ')}`
+                          : ''}
+                      </span>
+                      {upstreamPlanes.length > 0 && (
+                        <Button size="xs" variant="ghost" onClick={() => setPlanar({ planesDeg: upstreamPlanesRounded })}>
+                          Align
+                        </Button>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {isCardanTx && (
+                  <>
+                    <div className="row2">
+                      <NumberField
+                        label="Axial Pitch"
+                        value={seg.transmission.pitch}
+                        unit="mm"
+                        min={0.2}
+                        max={25}
+                        step={0.1}
+                        precision={2}
+                        tooltip="Centre-to-centre spacing of the cutout rings. Solid ring width = pitch − kerf."
+                        onChange={(v) => setTx({ pitch: v })}
+                      />
+                      <NumberField
+                        label="Cuts / Rev"
+                        value={2}
+                        precision={0}
+                        disabled
+                        tooltip="Orthogonal oval rings always have two opposing cutouts."
+                        onChange={() => undefined}
+                      />
+                    </div>
+                    <div className="row2">
+                      <NumberField
+                        label="Separation Angle"
+                        value={seg.transmission.separationDeg}
+                        unit="deg"
+                        min={1}
+                        max={120}
+                        step={1}
+                        precision={1}
+                        tooltip="Angular width of each of the two flexure hinges, 180° apart. Each cutout spans 180° minus this."
+                        onChange={(v) => setTx({ separationDeg: v })}
+                      />
+                      <NumberField
+                        label="Riffle Angle"
+                        value={seg.transmission.riffleDeg}
+                        unit="deg"
+                        min={0}
+                        max={180}
+                        step={5}
+                        precision={1}
+                        tooltip="Rotation between consecutive rings. 90° gives a Cardan (universal-joint) shaft."
+                        onChange={(v) => setTx({ riffleDeg: v })}
+                      />
+                    </div>
+                    <div className="row2">
+                      <NumberField
+                        label="Corner Radius (0=auto)"
+                        value={seg.transmission.cornerRadius ?? 0}
+                        unit="mm"
+                        min={0}
+                        max={5}
+                        step={0.05}
+                        precision={2}
+                        tooltip="Fillet radius of the cutout corners. 0 = kerf / 2, a full stadium. Clamped to kerf / 2 and half the cutout length."
+                        onChange={(v) => setTx({ cornerRadius: Math.max(0, v) })}
+                      />
+                      <NumberField
+                        label="Max Path κ"
+                        value={seg.transmission.maxCurvature * 1000}
+                        unit="1/m"
+                        min={0}
+                        max={200}
+                        step={1}
+                        precision={1}
+                        onChange={(v) => setTx({ maxCurvature: v / 1000 })}
+                      />
+                    </div>
+                  </>
+                )}
+
+                {anyFlexTx && !isPlanarTx && !isCardanTx && (
                   <>
                     <div className="row2">
                       <NumberField
@@ -905,8 +1134,10 @@ export function Inspector({
               <Collapsible title="Transmission Readout" ordinal="03">
                 <div className="metric-grid">
                   <div className="metric">
-                    <div className="v mono">{txOuter.meta.segments} × {txOuter.meta.levels}</div>
-                    <div className="l">Segments × levels</div>
+                    <div className="v mono">
+                      {isPlanarTx || isCardanTx ? `${txOuter.meta.segments} (${txOuter.meta.slotCount})` : `${txOuter.meta.segments} × ${txOuter.meta.levels}`}
+                    </div>
+                    <div className="l">{isPlanarTx ? 'Notch pairs (windows)' : isCardanTx ? 'Oval rings (cutouts)' : 'Segments × levels'}</div>
                   </div>
                   <div className="metric">
                     <div className="v mono">{txOuter.meta.minFeature.toFixed(2)} mm</div>
@@ -918,11 +1149,22 @@ export function Inspector({
                   </div>
                   <div className="metric">
                     <div className="v mono">{txOuter.meta.gap.toFixed(2)} mm</div>
-                    <div className="l">Inter-segment gap</div>
+                    <div className="l">{isPlanarTx || isCardanTx ? 'Ring length' : 'Inter-segment gap'}</div>
                   </div>
-                  <div className="metric" title={`Effective EI ≈ ${txStiff.EI.toFixed(0)} N·mm² (solid ${txStiff.EI0.toFixed(0)} N·mm²)`}>
-                    <div className="v mono">{txStiff.invalid ? '—' : `${(txStiff.eiStar * 100).toFixed(2)}%`}</div>
-                    <div className="l">Bending EI* ({txPrimaryTube})</div>
+                  <div
+                    className="metric"
+                    title={
+                      `Effective EI ≈ ${txStiff.EI.toFixed(0)} N·mm² (solid ${txStiff.EI0.toFixed(0)} N·mm²)` +
+                      (txStiff.eiStiffStar != null ? ` · out of plane ${(txStiff.eiStiffStar * 100).toFixed(1)}%` : '') +
+                      (txStiff.eiRangeStar ? ` · ${(txStiff.eiRangeStar[0] * 100).toFixed(2)}–${(txStiff.eiRangeStar[1] * 100).toFixed(2)}% over bend directions` : '') +
+                      (txStiff.hingeEffectiveLength != null ? ` · hinge effective length ${txStiff.hingeEffectiveLength.toFixed(2)} mm` : '') +
+                      (txStiff.postBucklingLoad != null ? ` · ${isCardanTx ? 'hinge' : 'post'} buckling ≈ ${txStiff.postBucklingLoad.toFixed(0)} N` : '')
+                    }
+                  >
+                    <div className="v mono">
+                      {txStiff.invalid ? '—' : `${(txStiff.eiStar * 100).toFixed(isPlanarTx ? 3 : 2)}%`}
+                    </div>
+                    <div className="l">{isPlanarTx ? 'In-plane EI*' : isCardanTx ? 'Mean EI*' : 'Bending EI*'} ({txPrimaryTube})</div>
                   </div>
                   <div className="metric" title={`Effective AE ≈ ${(txStiff.AE / 1000).toFixed(2)} kN (${txStiff.decouplingRatio.toFixed(2)}× EI*)`}>
                     <div className="v mono">{txStiff.invalid ? '—' : `${(txStiff.aeStar * 100).toFixed(2)}%`}</div>
@@ -965,6 +1207,88 @@ export function Inspector({
                 {txOuter.notes.length > 0 && (
                   <div className="help-text" style={{ marginTop: 8 }}>{txOuter.notes.join(' · ')}</div>
                 )}
+              </Collapsible>
+
+              <Collapsible
+                title="Mounting Cross-Pin"
+                ordinal="04"
+                badge={seg.baseHole?.enabled ? <span className="chip ok">on</span> : undefined}
+              >
+                <Toggle
+                  label="Mounting hole at the proximal end"
+                  checked={Boolean(seg.baseHole?.enabled)}
+                  onChange={(v) => setBaseHole({ enabled: v })}
+                  hint="Diametric cross-pin hole in the solid transmission end, for a gearbox or drive coupling"
+                />
+                {seg.baseHole?.enabled && (() => {
+                  const pats = res ? buildLaserPatterns(seg, res, true) : [];
+                  const solid = pats.map((p) => ({
+                    tube: p.tube,
+                    firstCut: Math.min(...p.cuts.map((c) => c.z0), Infinity),
+                    placed: p.notes.some((n) => n.startsWith('Mounting cross-pin:')),
+                    skipped: p.notes.some((n) => n.startsWith('Mounting cross-pin skipped')),
+                  }));
+                  return (
+                    <div style={{ marginTop: 10 }}>
+                      <div className="row2">
+                        <SelectField
+                          label="Tubes"
+                          value={seg.baseHole.tubes}
+                          options={[
+                            { value: 'both', label: 'Outer and inner' },
+                            { value: 'outer', label: 'Outer only' },
+                            { value: 'inner', label: 'Inner only' },
+                          ]}
+                          onChange={(v) => setBaseHole({ tubes: v as SegmentConfig['baseHole']['tubes'] })}
+                        />
+                        <NumberField
+                          label="Hole Ø"
+                          value={seg.baseHole.holeDiameter}
+                          unit="mm"
+                          min={0.3}
+                          max={8}
+                          step={0.05}
+                          precision={2}
+                          onChange={(v) => setBaseHole({ holeDiameter: v })}
+                        />
+                      </div>
+                      <div className="row2">
+                        <NumberField
+                          label="End Setback"
+                          value={seg.baseHole.holeDistance}
+                          unit="mm"
+                          min={0.5}
+                          max={200}
+                          step={0.5}
+                          precision={1}
+                          tooltip="Centre distance of the hole from each tube's proximal end (the gearbox end)."
+                          onChange={(v) => setBaseHole({ holeDistance: v })}
+                        />
+                        <NumberField
+                          label="Clocking Angle"
+                          value={seg.baseHole.angleDeg}
+                          unit="deg"
+                          min={-180}
+                          max={180}
+                          step={15}
+                          precision={0}
+                          tooltip="0° aligns with the notch cut plane; 90° pierces the lateral walls."
+                          onChange={(v) => setBaseHole({ angleDeg: v })}
+                        />
+                      </div>
+                      <div className="help-text" style={{ marginTop: 6 }}>
+                        {solid.length === 0
+                          ? 'Complete the design to place the hole.'
+                          : solid
+                              .map((s) =>
+                                `${s.tube}: solid end ${Number.isFinite(s.firstCut) ? s.firstCut.toFixed(1) : '—'} mm` +
+                                  (s.placed ? ' · hole placed' : s.skipped ? ' · does not fit, lengthen the solid end or move the hole' : ' · not selected'),
+                              )
+                              .join(' · ')}
+                      </div>
+                    </div>
+                  );
+                })()}
               </Collapsible>
             </>
           )}
@@ -1050,6 +1374,19 @@ export function Inspector({
                     step={0.02}
                     precision={2}
                     onChange={(v) => set({ minClearance: v })}
+                  />
+                </div>
+                <div className="row2">
+                  <NumberField
+                    label="Notch Corner Radius"
+                    value={seg.notchCornerRadius ?? 0}
+                    unit="mm"
+                    min={0}
+                    max={2}
+                    step={0.05}
+                    precision={2}
+                    tooltip="Fillet at the four corners of each notch window, where the backbone meets the notch face. Lowers the stress peak there and stops the laser dwelling in a sharp corner. 0 = sharp."
+                    onChange={(v) => set({ notchCornerRadius: Math.max(0, v) })}
                   />
                 </div>
                 <Toggle
