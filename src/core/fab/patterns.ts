@@ -3,6 +3,7 @@ import type { SegmentConfig, SegmentResult, TubeSpec } from '../types';
 import { norm2pi } from './build';
 import { resolveBaseHole, resolveTipFeature } from './tipFeature';
 import { transmissionDesign } from './transmission';
+import { leadInLength, proximalLayout } from './layout';
 
 export interface CutRegion {
   /** unrolled circumferential coordinate, mm */
@@ -224,7 +225,8 @@ function transmissionRegions(
 
 export function buildLaserPatterns(cfg: SegmentConfig, res: SegmentResult, includeTransmission = true): TubePattern[] {
   const out: TubePattern[] = [];
-  const leadIn = Math.min(3, Math.max(0.5, (res.notches[0]?.c ?? 1) / 2));
+  const leadIn = leadInLength(res);
+  const layout = proximalLayout(cfg, res);
   const tubes: { tube: 'outer' | 'inner'; spec: TubeSpec; label: string; phi: (i: number) => number; g: (i: number) => number }[] = [
     {
       tube: 'outer',
@@ -246,10 +248,8 @@ export function buildLaserPatterns(cfg: SegmentConfig, res: SegmentResult, inclu
     const geom = tubeGeom(t.spec);
     const R = geom.od / 2;
     const circ = TAU * R;
-    const coupler = cfg.transmission.coupler;
-    const solidEnd = Math.max(0, coupler?.length ?? 0);
-    const extension = (t.tube === 'inner' ? Math.max(0, cfg.innerExtension || 0) : Math.max(0, cfg.outerExtension || 0)) +
-      (coupler?.enabled && (coupler.tubes === 'both' || coupler.tubes === t.tube) ? solidEnd : 0);
+    const coupler = cfg.extensionFrom === 'base' ? undefined : cfg.transmission.coupler;
+    const extension = layout[t.tube];
     const activeStart = cfg.transmission.length + leadIn + extension;
     const total = activeStart + res.activeTubeLength;
     const tipResolved = resolveTipFeature(cfg.tipFeature, geom, total);

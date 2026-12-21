@@ -142,6 +142,16 @@ describe('proximal mounting cross-pin hole', () => {
     expect(normalizeProject(legacy)!.segments[0].baseHole.innerHoleDistance).toBe(6);
   });
 
+  it('raises a setback closer than the hole radius + 0.4 mm and says so', () => {
+    const cfg = seg({ holeDiameter: 4, holeDistance: 0.5, innerHoleDistance: 5 });
+    const r = designProject({ ...PRINTED_DEMO(), segments: [cfg] });
+    const tubes = buildSegmentTubes(cfg, r.segments[0], { includeTransmission: true });
+    expect(tubes.outer.baseHole?.zH).toBeCloseTo(2.4, 9);
+    expect(tubes.inner.baseHole?.zH).toBe(5);
+    expect(r.warnings.some((w) => w.includes('outer mounting hole setback raised from 0.5 to 2.4 mm'))).toBe(true);
+    expect(r.warnings.some((w) => w.includes('inner mounting hole setback raised'))).toBe(false);
+  });
+
   it('passes the hole to the STEP export', () => {
     const cfg = seg({ holeDistance: 6 });
     const tubes = buildSegmentTubes(cfg, design(cfg), { includeTransmission: true });

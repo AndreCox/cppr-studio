@@ -301,12 +301,30 @@ export function Robot3D({
       const baseT = new THREE.Vector3(0, 0, 1).applyQuaternion(baseQ).normalize();
       const baseN = new THREE.Vector3(1, 0, 0).applyQuaternion(baseQ).normalize();
       const segIndex = assembly.worldSegments.findIndex((w) => w.segmentId === seg.segmentId);
-      const upstreamPts: THREE.Vector3[] = [];
-      for (let k = 0; k < Math.max(0, segIndex); k++) {
-        for (const p of assembly.worldSegments[k].points) upstreamPts.push(new THREE.Vector3(p[0], p[1], p[2]));
-      }
       const basePoint = new THREE.Vector3(seg.base.position[0], seg.base.position[1], seg.base.position[2]);
-      const backwardPts: THREE.Vector3[] = [basePoint.clone(), ...upstreamPts.slice(0, -1).reverse().map((p) => p.clone())];
+      // Upstream centreline (robot base -> this segment's base) with exact forward tangents: each
+      // segment's base tangent at its start, central differences inside (exact on an arc), and
+      // the next segment's base tangent at its end. Tangents from chords would tilt everything
+      // swept behind the robot base by half a chord angle relative to segment 1's own tubes.
+      const fwd: { p: THREE.Vector3; T: THREE.Vector3 }[] = [];
+      const pushFwd = (p: THREE.Vector3, T: THREE.Vector3) => {
+        const prev = fwd[fwd.length - 1];
+        if (prev && prev.p.distanceTo(p) < 1e-9) prev.T = T;
+        else fwd.push({ p, T });
+      };
+      for (let k = 0; k < Math.max(0, segIndex); k++) {
+        const ws = assembly.worldSegments[k];
+        const q = ws.base.quaternion;
+        const segT = new THREE.Vector3(0, 0, 1).applyQuaternion(new THREE.Quaternion(q[0], q[1], q[2], q[3]).normalize()).normalize();
+        const P = ws.points.map((p) => new THREE.Vector3(p[0], p[1], p[2]));
+        for (let i = 0; i < P.length - 1; i++) {
+          const T = i === 0 ? segT : P[i + 1].clone().sub(P[i - 1]).normalize();
+          pushFwd(P[i], T);
+        }
+      }
+      pushFwd(basePoint.clone(), baseT.clone());
+      const backward = fwd.reverse();
+      const backwardPts: THREE.Vector3[] = backward.map((f) => f.p.clone());
       const backwardCum: number[] = [0];
       for (let i = 1; i < backwardPts.length; i++) backwardCum.push(backwardCum[i - 1] + backwardPts[i].distanceTo(backwardPts[i - 1]));
       const backwardLen = backwardCum[backwardCum.length - 1] ?? 0;
@@ -315,7 +333,7 @@ export function Robot3D({
       let backN = baseN.clone();
       for (let i = 0; i < backwardPts.length; i++) {
         // Forward centreline tangent at this point, so the frame matches the active section at d=0.
-        const T = i === 0 ? baseT.clone() : backwardPts[i - 1].clone().sub(backwardPts[i]).normalize();
+        const T = i === 0 ? baseT.clone() : backward[i].T.clone();
         if (i > 0) {
           const q = new THREE.Quaternion().setFromUnitVectors(backPrevT, T);
           backN.applyQuaternion(q);

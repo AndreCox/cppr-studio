@@ -20,6 +20,7 @@ import {
 } from '../model/mechanics';
 import { findMaterial } from '../materials';
 import { resolveTipFeature } from '../fab/tipFeature';
+import { leadInLength, proximalLayout } from '../fab/layout';
 import { effectiveTransmissionPattern, transmissionDesign } from '../fab/transmission';
 import { estimateTransmissionStiffness } from '../fab/transmissionOpt';
 import type {
@@ -376,7 +377,12 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
     const phiOuter = custom.phiOuter ?? 0;
     const sign: 1 | -1 = Math.abs(phiOuter) < Math.PI / 2 ? -1 : 1;
     customQDesign = custom.qDesign;
-    info.push('Using imported custom notch schedule (gOuter/gInner/qDesign).');
+    const hList = custom.notchLengths && custom.notchLengths.length === n ? custom.notchLengths : null;
+    info.push(
+      hList
+        ? `Using imported custom notch schedule (gOuter/gInner/qDesign) with per-notch heights ${Math.min(...hList).toFixed(2)}–${Math.max(...hList).toFixed(2)} mm.`
+        : 'Using imported custom notch schedule (gOuter/gInner/qDesign).',
+    );
 
     for (let j = 0; j < n; j++) {
       const gO = clamp(custom.gOuter[j], 0, tableO.gPhysMax * 0.995);
@@ -386,11 +392,12 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
       const EIOuter = ctx.EO * secO.Iyy;
       const EIInner = ctx.EI * secI.Iyy;
       const EIUnmatched = Math.abs(EIOuter - EIInner) / Math.max(1e-9, EIOuter, EIInner) > 0.06;
+      const hj = hList ? Math.max(1e-3, hList[j]) : hCustom;
       planned.push({
         gO,
         gI,
-        h: hCustom,
-        l,
+        h: hj,
+        l: hj,
         c,
         kappaSigned: 0,
         sign,
@@ -636,20 +643,26 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
     );
   }
 
-  if ((cfg.innerExtension || 0) > 0) {
+  if (cfg.extensionFrom === 'base') {
+    info.push(
+      `Proximal tube ends measured from the robot base: outer ${(cfg.outerExtension || 0).toFixed(1)} mm, inner ` +
+        `${(cfg.innerExtension || 0).toFixed(1)} mm behind it. Lengthening the transmission moves its pattern back toward ` +
+        'the ends without changing the tube lengths.',
+    );
+  } else if ((cfg.innerExtension || 0) > 0) {
     info.push(
       `Inner tube handle extension: ${(cfg.innerExtension).toFixed(0)} mm of solid tube beyond the outer tube at the base ` +
         '(for hand pull/push; included in the full + flex inner STL and laser pattern, not in the kinematics).',
     );
   }
-  if ((cfg.outerExtension || 0) > 0) {
+  if (cfg.extensionFrom !== 'base' && (cfg.outerExtension || 0) > 0) {
     info.push(
       `Outer tube solid extension: ${(cfg.outerExtension).toFixed(0)} mm beyond the base, joined to the outer transmission ` +
         '(included in the complete outer STL and laser pattern, not in the kinematics).',
     );
   }
   const coupler = cfg.transmission.coupler;
-  if (coupler?.enabled && coupler.length > 0) {
+  if (cfg.extensionFrom !== 'base' && coupler?.enabled && coupler.length > 0) {
     info.push(
       `Solid proximal end section: ${coupler.length.toFixed(0)} mm added to the ${coupler.tubes === 'both' ? 'outer and inner' : coupler.tubes} tube(s) ` +
         'after the transmission. It is part of the complete tube, laser pattern and STEP/STL export; no separate sleeve.',
@@ -757,6 +770,13 @@ export function designSegment(cfg: SegmentConfig, materials: Material[]): Segmen
     if (isCustom) {
       notch.kappaTarget = kappaUsed;
       pair.kappaTarget = kappaUsed;
+      // An imported schedule gives the cut height h, the length of the outer tube's neutral
+      // axis over the notch. The bent centreline is l = h / (1 - gamma_outer kappa) with the
+      // signed offset, as in the exact model (mechanics.ts): shorter than h when the outer
+      // backbone is outside the bend, longer when it is inside.
+      const den = 1 - pair.gammaOuter * kappaUsed;
+      notch.l = den > 0.05 ? notch.h / den : notch.h / 0.05;
+      pair.l = notch.l;
     }
     const st = notchStrains(pair, kappaUsed);
     const util = Math.max(
@@ -870,16 +890,15 @@ export function tightestRadius(res: SegmentResult): number | null {
 /** Total tube length including transmission, solid extensions, lead-in, and tip extension. */
 export function tubeLengths(cfg: SegmentConfig, res: SegmentResult): { outer: number; inner: number } {
   const trans = Math.max(0, cfg.transmission.length);
-  const c = cfg.transmission.coupler;
-  const solid = c?.enabled ? Math.max(0, c.length) : 0;
+  const lay = proximalLayout(cfg, res);
   const outerGeom = { od: cfg.outerTube.od, id: cfg.outerTube.od - 2 * cfg.outerTube.wall };
   const innerGeom = { od: cfg.innerTube.od, id: cfg.innerTube.od - 2 * cfg.innerTube.wall };
   const tipO = resolveTipFeature(cfg.tipFeature, outerGeom)?.extension ?? 0;
   const tipI = resolveTipFeature(cfg.tipFeature, innerGeom)?.extension ?? 0;
-  const leadIn = Math.min(3, Math.max(0.5, (res.notches[0]?.c ?? 1) / 2));
+  const leadIn = leadInLength(res);
   return {
-    outer: res.activeTubeLength + trans + leadIn + tipO + Math.max(0, cfg.outerExtension || 0) + (c?.tubes !== 'inner' ? solid : 0),
-    inner: res.activeTubeLength + trans + leadIn + tipI + Math.max(0, cfg.innerExtension || 0) + (c?.tubes !== 'outer' ? solid : 0),
+    outer: res.activeTubeLength + trans + leadIn + tipO + lay.outer,
+    inner: res.activeTubeLength + trans + leadIn + tipI + lay.inner,
   };
 }
 

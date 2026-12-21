@@ -131,6 +131,11 @@ export interface TransmissionConfig {
   /** Largest curvature the transmission must accommodate, 1/mm */
   maxCurvature: number;
   /**
+   * Size maxCurvature from the upstream sections' peak notch curvature (with a margin) instead of
+   * the typed value. Missing = true. Has no effect on the first enabled segment (nothing upstream).
+   */
+  maxCurvatureAuto?: boolean;
+  /**
    * Orthogonal-oval cutouts: fillet radius of the cutout corners on the unrolled outer
    * surface, mm. 0 = auto (kerf / 2, a full stadium). Always clamped to kerf / 2 and half
    * the cutout arc length.
@@ -169,6 +174,8 @@ export interface CustomNotchSchedule {
   notchLength?: number;
   /** Rigid uncut length c, mm (defaults to activeLength * beta / notches) */
   uncutLength?: number;
+  /** Per-notch heights h_j, mm, base to tip (overrides notchLength when it has one entry per notch) */
+  notchLengths?: number[];
   /** Outer neutral-axis orientation angle, rad (0 or Math.PI; defaults to 0 = outer backbone +X) */
   phiOuter?: number;
 }
@@ -191,6 +198,12 @@ export interface SegmentConfig {
   innerExtension: number;
   /** Extra solid length at the proximal end of the outer tube, joined to the transmission. */
   outerExtension: number;
+  /**
+   * What the Outer/Inner extensions measure. 'tube' (default): solid length behind the
+   * transmission. 'base': distance from the robot base (z = 0) back to each proximal tube end,
+   * so lengthening the transmission (e.g. for push/pull stroke) leaves the tube ends in place.
+   */
+  extensionFrom?: 'tube' | 'base';
   /** Optional tip collar with a diametric cross-pin hole at both distal tips */
   tipFeature: TipFeatureConfig;
   /** Optional mounting cross-pin hole near the proximal end of the transmission tube(s) */
@@ -351,6 +364,8 @@ export interface SegmentResult {
   tipError: number;
   /** Physical (unactuated) tube length including straight sections; not incl. transmission */
   activeTubeLength: number;
+  /** Distance along the tubes from the robot base (z = 0) to this segment's bending section, mm (set by designProject) */
+  baseOffset?: number;
   /** Max achievable centreline curvature for this geometry/limits, 1/mm */
   kappaCapacity: number | null;
   /** Mass of the two active tube pairs, g */

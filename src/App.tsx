@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { Project, SegmentConfig } from './core/types';
 import { cloneSegment, makeSegment, newProject, defaultShape } from './core/defaults';
 import { designProject } from './core/design/robot';
+import { autoPathCurvatures, withAutoPathCurvatures } from './core/fab/pathCurvature';
 import { buildReportHtml } from './core/export/report';
 import type { TipForce } from './core/cosserat/stiffness';
 import { useProject, normalizeProject } from './state/useProject';
@@ -105,6 +106,13 @@ export default function App() {
     const out = designProject(debouncedProject);
     return { result: out, designing: debouncedProject !== project };
   }, [debouncedProject, project]);
+
+  // Automatic Max Path κ follows the upstream design: write it into the project (outside the undo
+  // history) so the fabrication views, exports and saved files all use the same value.
+  useEffect(() => {
+    const values = autoPathCurvatures(debouncedProject, result);
+    if (values.size) setProject((p) => withAutoPathCurvatures(p, values), false);
+  }, [debouncedProject, result, setProject]);
 
   const selectedIndex = Math.max(0, project.segments.findIndex((s) => s.id === selectedId));
   const selected = project.segments[selectedIndex] ?? project.segments[0];

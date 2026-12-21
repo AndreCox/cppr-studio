@@ -95,9 +95,10 @@ export function buildReportHtml(project: Project, result: RobotResult): string {
               <tr><th>Outer tube</th><td>⌀${mm(cfg.outerTube.od)} × ${mm(cfg.outerTube.wall)} wall — ${esc(matO.name)}</td></tr>
               <tr><th>Inner tube</th><td>⌀${mm(cfg.innerTube.od)} × ${mm(cfg.innerTube.wall)} wall — ${esc(matI.name)}</td></tr>
               <tr><th>Radial clearance</th><td>${mm(res.clearance, 3)}</td></tr>
-              ${cfg.innerExtension > 0 ? `<tr><th>Inner handle extension</th><td>${mm(cfg.innerExtension, 0)} solid proximal length</td></tr>` : ''}
-              ${(cfg.outerExtension ?? 0) > 0 ? `<tr><th>Outer solid extension</th><td>${mm(cfg.outerExtension, 0)} solid proximal length</td></tr>` : ''}
-              ${cfg.transmission.coupler?.enabled ? `<tr><th>Solid proximal end section</th><td>+${mm(cfg.transmission.coupler.length, 0)} solid · ${cfg.transmission.coupler.tubes} tube(s) · part of the complete tube</td></tr>` : ''}
+              ${cfg.extensionFrom === 'base' ? `<tr><th>Proximal tube ends</th><td>outer ${mm(cfg.outerExtension, 1)} / inner ${mm(cfg.innerExtension, 1)} behind the robot base</td></tr>` : ''}
+              ${cfg.extensionFrom !== 'base' && cfg.innerExtension > 0 ? `<tr><th>Inner handle extension</th><td>${mm(cfg.innerExtension, 0)} solid proximal length</td></tr>` : ''}
+              ${cfg.extensionFrom !== 'base' && (cfg.outerExtension ?? 0) > 0 ? `<tr><th>Outer solid extension</th><td>${mm(cfg.outerExtension, 0)} solid proximal length</td></tr>` : ''}
+              ${cfg.extensionFrom !== 'base' && cfg.transmission.coupler?.enabled ? `<tr><th>Solid proximal end section</th><td>+${mm(cfg.transmission.coupler.length, 0)} solid · ${cfg.transmission.coupler.tubes} tube(s) · part of the complete tube</td></tr>` : ''}
               ${cfg.baseHole?.enabled ? `<tr><th>Mounting cross-pin</th><td>Ø${mm(cfg.baseHole.holeDiameter, 2)} diametric hole ${[cfg.baseHole.tubes !== 'inner' ? `${mm(cfg.baseHole.holeDistance, 1)} (outer)` : '', cfg.baseHole.tubes !== 'outer' ? `${mm(cfg.baseHole.innerHoleDistance ?? cfg.baseHole.holeDistance, 1)} (inner)` : ''].filter(Boolean).join(' / ')} from the proximal end · ${cfg.baseHole.tubes === 'both' ? 'outer and inner' : cfg.baseHole.tubes} tube · ${cfg.baseHole.angleDeg.toFixed(0)}°</td></tr>` : ''}
               ${cfg.tipFeature?.enabled ? `<tr><th>Tip cross-pin</th><td>+${mm(cfg.tipFeature.extension, 1)} to both tips · Ø${mm(cfg.tipFeature.holeDiameter, 2)} diametric hole ${mm(cfg.tipFeature.holeDistance, 1)} from the tip · ${cfg.tipFeature.angleDeg.toFixed(0)}°</td></tr>` : ''}
               <tr><th>Cut profile</th><td>${cfg.cutType === 'chord' ? 'chord (milled/printed)' : 'radial (laser)'}</td></tr>

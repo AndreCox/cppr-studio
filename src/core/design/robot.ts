@@ -1,6 +1,9 @@
 import { designSegment } from './segment';
 import { effectiveTransmissionPattern } from '../fab/transmission';
 import { buildLaserPatterns } from '../fab/patterns';
+import { proximalLayout, upstreamSpan } from '../fab/layout';
+import { autoPathCurvature, pathCurvatureIsAuto, upstreamPeakCurvature } from '../fab/pathCurvature';
+import { baseHoleSetback } from '../fab/tipFeature';
 import { solveActuation } from '../model/mechanics';
 import type {
   ActuationState,
@@ -222,35 +225,75 @@ export function designProject(project: Project): RobotResult {
   const enabled = project.segments.filter((s) => s.enabled);
 
   for (let i = 0; i < enabled.length; i++) {
-    const cfg = enabled[i];
+    // The transmission runs through every upstream bending section: with Max Path κ automatic,
+    // size it from their peak notch curvature (the designed upstream results), else check it.
+    const pathPeak = upstreamPeakCurvature(segments);
+    const auto = pathPeak !== null && pathCurvatureIsAuto(enabled[i].transmission);
+    const cfg = auto
+      ? { ...enabled[i], transmission: { ...enabled[i].transmission, maxCurvature: autoPathCurvature(pathPeak) } }
+      : enabled[i];
     const res = designSegment(cfg, project.materials);
+    if (pathPeak !== null && !auto && cfg.transmission.length > 0 && cfg.transmission.maxCurvature < pathPeak - 1e-6) {
+      res.warnings.push(
+        `Max Path κ is ${(cfg.transmission.maxCurvature * 1000).toFixed(1)} 1/m but the upstream notches bend the ` +
+          `transmission to ${(pathPeak * 1000).toFixed(1)} 1/m, so its closure and strain checks are optimistic. ` +
+          `Set it to at least ${(autoPathCurvature(pathPeak) * 1000).toFixed(0)} 1/m, or switch it to Auto.`,
+      );
+    }
+    res.baseOffset = segments.reduce((a, r, k) => a + upstreamSpan(enabled[k], r), 0);
     segments.push(res);
-    for (const e of res.errors) errors.push(`${cfg.name}: ${e}`);
-    for (const w of res.warnings) warnings.push(`${cfg.name}: ${w}`);
-    for (const i of res.info) info.push(`${cfg.name}: ${i}`);
+    if (cfg.extensionFrom === 'base') {
+      const lay = proximalLayout(cfg, res);
+      const short = (['outer', 'inner'] as const).filter((t) => lay.overrun[t]);
+      if (short.length) {
+        res.warnings.push(
+          `the transmission reaches ${lay.txBehindBase.toFixed(1)} mm behind the base, past the ${short.join(' and ')} ` +
+            'tube end you set, so the tube is lengthened to hold it. Move the tube end back or shorten the transmission.',
+        );
+      }
+      if (i > 0 && cfg.transmission.length > 0) {
+        res.info.push(
+          `the transmission starts ${lay.txBehindBase.toFixed(1)} mm ${lay.txBehindBase >= 0 ? 'behind' : 'in front of'} the base ` +
+            `(design push/pull ${Math.abs(res.qDesign).toFixed(1)} mm).`,
+        );
+      }
+    }
 
     if (cfg.tipFeature?.enabled && i < enabled.length - 1) {
-      warnings.push(
-        `${cfg.name}: the tip cross-pin extension is enabled on a non-distal segment; it may interfere with the next pair. ` +
+      res.warnings.push(
+        `the tip cross-pin extension is enabled on a non-distal segment; it may interfere with the next pair. ` +
           'Enable it only on the final segment, or move it distally.',
       );
     } else if (cfg.tipFeature?.enabled) {
-      info.push(
-        `${cfg.name}: tip cross-pin at the distal tip (+${cfg.tipFeature.extension.toFixed(0)} mm tube extension, ` +
+      res.info.push(
+        `tip cross-pin at the distal tip (+${cfg.tipFeature.extension.toFixed(0)} mm tube extension, ` +
           `Ø${cfg.tipFeature.holeDiameter.toFixed(2)} mm hole ${cfg.tipFeature.holeDistance.toFixed(1)} mm from the tip).`,
       );
+    }
+    if (cfg.baseHole?.enabled) {
+      for (const tube of ['outer', 'inner'] as const) {
+        if (cfg.baseHole.tubes !== 'both' && cfg.baseHole.tubes !== tube) continue;
+        const sb = baseHoleSetback(cfg, tube);
+        if (sb.raised) {
+          res.warnings.push(
+            `${tube} mounting hole setback raised from ${sb.requested.toFixed(1)} to ${sb.used.toFixed(1)} mm. ` +
+              `The setback is to the hole centre; closer than radius + 0.4 mm, the Ø${cfg.baseHole.holeDiameter.toFixed(2)} mm hole ` +
+              'would break through the tube end.',
+          );
+        }
+      }
     }
     if (cfg.baseHole?.enabled && res.errors.length === 0 && res.notches.length > 0) {
       for (const p of buildLaserPatterns(cfg, res, true)) {
         for (const n of p.notes) {
-          if (n.startsWith('Mounting cross-pin skipped')) warnings.push(`${cfg.name}: ${n}`);
-          else if (n.startsWith('Mounting cross-pin:')) info.push(`${cfg.name} ${p.tube} tube: ${n}`);
+          if (n.startsWith('Mounting cross-pin skipped')) res.warnings.push(n);
+          else if (n.startsWith('Mounting cross-pin:')) res.info.push(`${p.tube} tube: ${n}`);
         }
       }
       const ids = (cfg.baseHole.tubes === 'both' ? [cfg.outerTube, cfg.innerTube] : [cfg.baseHole.tubes === 'outer' ? cfg.outerTube : cfg.innerTube]).map((t) => t.od - 2 * t.wall);
       if (cfg.baseHole.holeDiameter >= 0.9 * Math.min(...ids)) {
-        warnings.push(
-          `${cfg.name}: mounting cross-pin Ø${cfg.baseHole.holeDiameter.toFixed(2)} mm approaches the tube bore; the walls beside it get very thin.`,
+        res.warnings.push(
+          `mounting cross-pin Ø${cfg.baseHole.holeDiameter.toFixed(2)} mm approaches the tube bore; the walls beside it get very thin.`,
         );
       }
     }
@@ -269,6 +312,9 @@ export function designProject(project: Project): RobotResult {
           'use a flex pattern only if the pair must be routed through a curved channel. Outer and inner patterns can be set independently.',
       );
     }
+    for (const e of res.errors) errors.push(`${cfg.name}: ${e}`);
+    for (const w of res.warnings) warnings.push(`${cfg.name}: ${w}`);
+    for (const i of res.info) info.push(`${cfg.name}: ${i}`);
   }
 
   for (let k = 1; k < enabled.length; k++) {
@@ -283,11 +329,12 @@ export function designProject(project: Project): RobotResult {
           'inner tube or reduce the distal outer tube.',
       );
     }
-    const upstreamLength = enabled.slice(0, k).reduce((a, s) => a + s.activeLength, 0);
+    // bending sections and tip collars the transmission has to pass through
+    const upstreamLength = segments[k].baseOffset ?? 0;
     if (cur.transmission.length < upstreamLength * 0.9) {
       warnings.push(
         `${cur.name}'s transmission section is ${cur.transmission.length.toFixed(0)} mm but it must span the ` +
-          `${upstreamLength.toFixed(0)} mm of upstream bending section to reach its active start. Increase the transmission length.`,
+          `${upstreamLength.toFixed(0)} mm of upstream bending section and tip collar to reach its active start. Increase the transmission length.`,
       );
     } else if (cur.transmission.length > upstreamLength + 60) {
       info.push(
@@ -322,7 +369,11 @@ export function designProject(project: Project): RobotResult {
 }
 
 export function segmentFor(cfg: SegmentConfig, project: Project): SegmentResult {
-  return designSegment(cfg, project.materials);
+  const res = designSegment(cfg, project.materials);
+  const enabled = project.segments.filter((s) => s.enabled);
+  const k = enabled.findIndex((s) => s.id === cfg.id);
+  res.baseOffset = enabled.slice(0, Math.max(0, k)).reduce((a, s) => a + upstreamSpan(s, designSegment(s, project.materials)), 0);
+  return res;
 }
 
 export { rotY, rotZ, mul, apply, quatFromMat };

@@ -36,6 +36,7 @@ export const defaultTransmission = (): TransmissionConfig => ({
   gap: 0,
   riffleDeg: 68.75,
   maxCurvature: 0.02,
+  maxCurvatureAuto: true,
   cornerRadius: 0,
   planar: defaultPlanarTransmission(),
 });

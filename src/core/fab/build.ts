@@ -12,6 +12,7 @@ import {
   type ResolvedBaseHole,
 } from './tipFeature';
 import type { CutType } from '../types';
+import { leadInLength, proximalLayout } from './layout';
 import type { SegmentConfig, SegmentResult } from '../types';
 
 const TAU = Math.PI * 2;
@@ -119,13 +120,10 @@ export function buildSegmentTubes(
 ): SegmentFab {
   const fullTube = opts.includeTransmission !== false;
   const T = fullTube ? Math.max(0, cfg.transmission.length) : 0;
-  const coupler = cfg.transmission.coupler;
-  const solidEnd = Math.max(0, coupler?.length ?? 0);
-  const solidOuter = fullTube && coupler?.enabled && (coupler.tubes === 'outer' || coupler.tubes === 'both') ? solidEnd : 0;
-  const solidInner = fullTube && coupler?.enabled && (coupler.tubes === 'inner' || coupler.tubes === 'both') ? solidEnd : 0;
-  const outerExtension = fullTube ? Math.max(0, cfg.outerExtension || 0) + solidOuter : 0;
-  const innerExtension = fullTube ? Math.max(0, cfg.innerExtension || 0) + solidInner : 0;
-  const leadIn = Math.min(3, Math.max(0.5, (res.notches[0]?.c ?? 1) / 2));
+  const layout = proximalLayout(cfg, res);
+  const outerExtension = fullTube ? layout.outer : 0;
+  const innerExtension = fullTube ? layout.inner : 0;
+  const leadIn = leadInLength(res);
   const activeStart = T + leadIn;
   const totalLength = activeStart + res.activeTubeLength;
   const outerActiveStart = outerExtension + activeStart;

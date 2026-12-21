@@ -352,8 +352,10 @@ export function buildTubeMesh(
 
   const nFill = 72;
   const baseAngles: number[] = [];
-  // Fill angles only smooth the cylinder; drop any that sit almost on a cut edge, which would
-  // leave a sliver (vertices microns apart that STL tools merge into open edges).
+  // Fill angles only smooth the cylinder; drop any that sit almost (not exactly) on a cut edge,
+  // which would leave a sliver (vertices microns apart that STL tools merge into open edges).
+  // Exact matches are merged by pushUniqueAngle, so those fill angles stay: dropping them would
+  // also remove them from every band where that cut is absent.
   const cutEdges: number[] = [];
   for (const g of geoms) {
     for (const th of [g.thetaOuter, g.thetaInner]) {
@@ -364,7 +366,10 @@ export function buildTubeMesh(
   for (let i = 0; i < nFill; i++) {
     const ang = (TAU * i) / nFill;
     // angle 0 must stay: each ring is swept from it round to 2π
-    if (i > 0 && cutEdges.some((e) => angDist(e, ang) < 1e-3)) continue;
+    if (i > 0 && cutEdges.some((e) => {
+      const d = angDist(e, ang);
+      return d < 1e-3 && d >= 1e-7;
+    })) continue;
     pushUniqueAngle(baseAngles, ang);
   }
 

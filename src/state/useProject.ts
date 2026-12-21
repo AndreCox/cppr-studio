@@ -76,6 +76,11 @@ export function normalizeProject(p: unknown): Project | null {
               ...(typeof cn.uncutLength === 'number' && Number.isFinite(cn.uncutLength)
                 ? { uncutLength: Number(cn.uncutLength) }
                 : {}),
+              ...(Array.isArray(cn.notchLengths) &&
+              cn.notchLengths.length === Math.min(cn.gOuter.length, cn.gInner.length) &&
+              cn.notchLengths.every((v) => typeof v === 'number' && Number.isFinite(v) && v > 0)
+                ? { notchLengths: cn.notchLengths.map(Number) }
+                : {}),
               ...(typeof cn.phiOuter === 'number' && Number.isFinite(cn.phiOuter)
                 ? { phiOuter: Number(cn.phiOuter) }
                 : {}),
@@ -85,6 +90,7 @@ export function normalizeProject(p: unknown): Project | null {
         ...s,
         innerExtension: s.innerExtension ?? 0,
         outerExtension: s.outerExtension ?? 0,
+        extensionFrom: s.extensionFrom === 'base' ? 'base' : 'tube',
         notchCornerRadius: normalizeCornerRadius(s.notchCornerRadius),
         baseHole: normalizeBaseHole(s.baseHole),
         tipFeature: {
@@ -95,6 +101,7 @@ export function normalizeProject(p: unknown): Project | null {
           ...defaultTransmission(),
           ...(s.transmission ?? {}),
           innerPattern: s.transmission?.innerPattern ?? 'same',
+          maxCurvatureAuto: s.transmission?.maxCurvatureAuto !== false,
           coupler: { ...defaultTransmission().coupler, ...(s.transmission?.coupler ?? {}) },
           planar: normalizePlanar(s.transmission?.planar),
           cornerRadius: normalizeCornerRadius(s.transmission?.cornerRadius),

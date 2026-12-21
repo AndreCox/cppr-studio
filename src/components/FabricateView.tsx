@@ -569,9 +569,11 @@ function readme(name: string, rows: Row[]): string {
     lines.push(
       `  - ${r.cfg.name}: L ${r.cfg.activeLength} mm, ${r.cfg.notches} notches, OD ${r.cfg.outerTube.od} / ${r.cfg.innerTube.od} mm, ` +
         `cut ${r.cfg.cutType}, q_design ${r.res.qDesign.toFixed(3)} mm, tau ${r.res.tauDesign.toFixed(2)} N` +
-        `${r.cfg.innerExtension > 0 ? `, inner handle +${r.cfg.innerExtension} mm` : ''}` +
-        `${(r.cfg.outerExtension ?? 0) > 0 ? `, outer solid extension +${r.cfg.outerExtension} mm` : ''}` +
-        `${r.cfg.transmission.coupler.enabled ? `, +${r.cfg.transmission.coupler.length} mm solid proximal end section` : ''}`,
+        (r.cfg.extensionFrom === 'base'
+          ? `, tube ends ${r.cfg.outerExtension} / ${r.cfg.innerExtension} mm (outer / inner) behind the base`
+          : `${r.cfg.innerExtension > 0 ? `, inner handle +${r.cfg.innerExtension} mm` : ''}` +
+            `${(r.cfg.outerExtension ?? 0) > 0 ? `, outer solid extension +${r.cfg.outerExtension} mm` : ''}` +
+            `${r.cfg.transmission.coupler.enabled ? `, +${r.cfg.transmission.coupler.length} mm solid proximal end section` : ''}`),
     );
   }
   lines.push(

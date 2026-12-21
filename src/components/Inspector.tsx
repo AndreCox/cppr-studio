@@ -13,6 +13,8 @@ import { findMaterial } from '../core/materials';
 import { PRESET_PROFILES, compileDesiredCurve, waypointsFromCurve } from '../core/geometry/curve';
 import { tubeLengths } from '../core/design/segment';
 import { buildLaserPatterns } from '../core/fab/patterns';
+import { convertExtensions, proximalLayout } from '../core/fab/layout';
+import { baseHoleSetback } from '../core/fab/tipFeature';
 import {
   effectiveTransmissionPattern,
   planarMisalignmentDeg,
@@ -20,6 +22,7 @@ import {
   transmissionDesign,
   upstreamBendPlanesDeg,
 } from '../core/fab/transmission';
+import { AUTO_PATH_KAPPA_MARGIN, pathCurvatureIsAuto } from '../core/fab/pathCurvature';
 import {
   estimateTransmissionStiffness,
   optimizeTransmission,
@@ -174,6 +177,9 @@ export function Inspector({
   const radialClearance = (outerId - seg.innerTube.od) / 2;
   const diamClearance = outerId - seg.innerTube.od;
   const lengthInfo = res ? tubeLengths(seg, res) : null;
+  const fromBase = seg.extensionFrom === 'base';
+  const customSchedule = !!(seg.customNotches && seg.customNotches.gOuter.length > 0 && seg.customNotches.gInner.length > 0);
+  const layout = res ? proximalLayout(seg, res) : null;
   const outerTxPattern = effectiveTransmissionPattern(seg, 'outer');
   const innerTxPattern = effectiveTransmissionPattern(seg, 'inner');
   const txPrimaryTube: 'outer' | 'inner' = outerTxPattern !== 'solid' ? 'outer' : innerTxPattern !== 'solid' ? 'inner' : 'outer';
@@ -185,6 +191,36 @@ export function Inspector({
   const upstreamPlanes = upstreamBendPlanesDeg(project, seg.id);
   const upstreamPlanesRounded = upstreamPlanes.map((p) => Math.round(p * 10) / 10);
   const isPlanarTx = txPrimaryPattern === 'planar';
+  const hasUpstream = project.segments.filter((s) => s.enabled).findIndex((s) => s.id === seg.id) > 0;
+  const pathKappaAuto = hasUpstream && pathCurvatureIsAuto(seg.transmission);
+  const pathKappaField = (
+    <div>
+      <NumberField
+        label={pathKappaAuto ? 'Max Path κ (auto)' : 'Max Path κ'}
+        value={seg.transmission.maxCurvature * 1000}
+        unit="1/m"
+        min={0}
+        max={400}
+        step={1}
+        precision={1}
+        disabled={pathKappaAuto}
+        tooltip={
+          hasUpstream
+            ? `Largest curvature the transmission is bent through: the upstream sections' peak notch curvature. Auto adds a ${Math.round((AUTO_PATH_KAPPA_MARGIN - 1) * 100)}% margin and follows the upstream design.`
+            : 'Largest curvature the transmission is bent through. This is the first section, so nothing upstream bends it; set it for the path behind the base.'
+        }
+        onChange={(v) => setTx({ maxCurvature: v / 1000 })}
+      />
+      {hasUpstream && (
+        <Toggle
+          label="Auto from upstream"
+          checked={pathKappaAuto}
+          onChange={(v) => setTx({ maxCurvatureAuto: v })}
+          hint="Size Max Path κ from the upstream sections' peak notch curvature"
+        />
+      )}
+    </div>
+  );
   const isCardanTx = txPrimaryPattern === 'cardan_oval';
   // Switching to the orthogonal oval pattern: 90° riffle, two cutouts per ring, and (if the
   // kerf is still a fine slot value) cutout proportions to start from, scaled to the tube.
@@ -502,11 +538,12 @@ export function Inspector({
                 <div className="row2">
                   <NumberField
                     label="Notch Count N"
-                    value={seg.notches}
+                    value={customSchedule ? seg.customNotches!.gOuter.length : seg.notches}
                     min={1}
                     max={40}
                     step={1}
                     precision={0}
+                    disabled={customSchedule}
                     onChange={(v) => set({ notches: Math.max(1, Math.round(v)) })}
                   />
                   <NumberField
@@ -517,9 +554,18 @@ export function Inspector({
                     step={0.05}
                     precision={2}
                     tooltip="Fraction of centreline occupied by rigid uncut spacers c (lower β = longer flexible notches)."
+                    disabled={customSchedule}
                     onChange={(v) => set({ beta: v })}
                   />
                 </div>
+                {customSchedule && (
+                  <div className="help-text" style={{ marginBottom: 8 }}>
+                    Set by the imported optimizer schedule ({seg.customNotches!.gOuter.length} notches with their own depths,
+                    lengths and rings), so these fields have no effect. To change the notch count, re-run the optimizer with
+                    a different notches-per-section, or use "Switch to shape-driven design" above, which redesigns the
+                    notches here from the target centreline and discards the optimized schedule.
+                  </div>
+                )}
 
                 <SelectField
                   label="Curvature Sizing Mode"
@@ -644,30 +690,68 @@ export function Inspector({
               </Collapsible>
 
               <Collapsible title="Proximal Extensions" ordinal="03">
+                <SelectField
+                  label="Measured From"
+                  value={fromBase ? 'base' : 'tube'}
+                  options={[
+                    { value: 'tube', label: 'Transmission start (solid length)' },
+                    { value: 'base', label: 'Robot base (z = 0)' },
+                  ]}
+                  onChange={(v) => {
+                    const to = v === 'base' ? 'base' : 'tube';
+                    if (to === (fromBase ? 'base' : 'tube')) return;
+                    onUpdateSegment((s) => {
+                      const conv = res ? convertExtensions(s, res, to) : {};
+                      return {
+                        ...s,
+                        ...conv,
+                        extensionFrom: to,
+                        // a legacy solid end section is folded into the base-referenced lengths
+                        ...(to === 'base' && s.transmission.coupler?.enabled
+                          ? { transmission: { ...s.transmission, coupler: { ...s.transmission.coupler, enabled: false, length: 0 } } }
+                          : {}),
+                      };
+                    });
+                  }}
+                />
                 <div className="row2">
                   <NumberField
-                    label="Outer Solid Ext."
+                    label={fromBase ? 'Outer End ← Base' : 'Outer Solid Ext.'}
                     value={seg.outerExtension ?? 0}
                     unit="mm"
                     min={0}
-                    max={250}
+                    max={fromBase ? 600 : 250}
                     step={1}
                     precision={1}
-                    tooltip="Solid proximal sheath/mount extension behind the outer transmission."
+                    tooltip={fromBase
+                      ? "Distance from the robot base (z = 0) back to the outer tube's proximal end. The tube end stays put when the transmission length changes."
+                      : 'Solid proximal sheath/mount extension behind the outer transmission.'}
                     onChange={(v) => set({ outerExtension: Math.max(0, v) })}
                   />
                   <NumberField
-                    label="Inner Handle Ext."
+                    label={fromBase ? 'Inner End ← Base' : 'Inner Handle Ext.'}
                     value={seg.innerExtension ?? 0}
                     unit="mm"
                     min={0}
-                    max={250}
+                    max={fromBase ? 600 : 250}
                     step={1}
                     precision={1}
-                    tooltip="Solid proximal actuation handle extending past the outer sheath."
+                    tooltip={fromBase
+                      ? "Distance from the robot base (z = 0) back to the inner tube's proximal end. The tube end stays put when the transmission length changes."
+                      : 'Solid proximal actuation handle extending past the outer sheath.'}
                     onChange={(v) => set({ innerExtension: Math.max(0, v) })}
                   />
                 </div>
+                {fromBase && layout && (
+                  <div className="help-text" style={{ marginTop: 6 }}>
+                    Solid behind the transmission: outer {layout.outer.toFixed(1)} mm · inner {layout.inner.toFixed(1)} mm.
+                    {layout.baseOffset > 0 || seg.transmission.length > 0
+                      ? ` Transmission starts ${Math.abs(layout.txBehindBase).toFixed(1)} mm ${layout.txBehindBase >= 0 ? 'behind' : 'in front of'} the base` +
+                        (res ? ` (design push/pull ${Math.abs(res.qDesign).toFixed(1)} mm)` : '') + '.'
+                      : ''}
+                    {layout.overrun.outer || layout.overrun.inner ? ' The transmission runs past a tube end you set, so that tube is lengthened.' : ''}
+                  </div>
+                )}
                 {hasLegacyCoupler && legacyCoupler && (
                   <div className="callout warn" style={{ marginTop: 6 }}>
                     <div>Legacy coupler enabled (+{legacyCoupler.length.toFixed(1)} mm on {legacyCoupler.tubes}).</div>
@@ -865,17 +949,7 @@ export function Inspector({
                     onChange={(v) => setTx({ length: v })}
                   />
                   {isPlanarTx ? (
-                    <NumberField
-                      label="Max Path κ"
-                      value={seg.transmission.maxCurvature * 1000}
-                      unit="1/m"
-                      min={0}
-                      max={200}
-                      step={1}
-                      precision={1}
-                      tooltip="Largest curvature of the upstream section the transmission runs through."
-                      onChange={(v) => setTx({ maxCurvature: v / 1000 })}
-                    />
+                    pathKappaField
                   ) : (
                     <NumberField
                       label="Kerf Width"
@@ -1023,16 +1097,7 @@ export function Inspector({
                         tooltip="Fillet radius of the cutout corners. 0 = kerf / 2, a full stadium. Clamped to kerf / 2 and half the cutout length."
                         onChange={(v) => setTx({ cornerRadius: Math.max(0, v) })}
                       />
-                      <NumberField
-                        label="Max Path κ"
-                        value={seg.transmission.maxCurvature * 1000}
-                        unit="1/m"
-                        min={0}
-                        max={200}
-                        step={1}
-                        precision={1}
-                        onChange={(v) => setTx({ maxCurvature: v / 1000 })}
-                      />
+                      {pathKappaField}
                     </div>
                   </>
                 )}
@@ -1116,16 +1181,7 @@ export function Inspector({
                         precision={1}
                         onChange={(v) => setTx({ riffleDeg: v })}
                       />
-                      <NumberField
-                        label="Max Path κ"
-                        value={seg.transmission.maxCurvature * 1000}
-                        unit="1/m"
-                        min={0}
-                        max={200}
-                        step={1}
-                        precision={1}
-                        onChange={(v) => setTx({ maxCurvature: v / 1000 })}
-                      />
+                      {pathKappaField}
                     </div>
                   </>
                 )}
@@ -1262,7 +1318,7 @@ export function Inspector({
                             max={300}
                             step={0.5}
                             precision={1}
-                            tooltip="Centre distance of the hole from the outer tube's proximal end (the gearbox end)."
+                            tooltip="Distance from the outer tube's proximal end (the gearbox end) to the hole centre. At least the hole radius + 0.4 mm, so the hole never breaks through the end."
                             onChange={(v) => setBaseHole({ holeDistance: v })}
                           />
                         )}
@@ -1275,7 +1331,7 @@ export function Inspector({
                             max={300}
                             step={0.5}
                             precision={1}
-                            tooltip="Centre distance of the hole from the inner tube's proximal end (the gearbox end)."
+                            tooltip="Distance from the inner tube's proximal end (the gearbox end) to the hole centre. At least the hole radius + 0.4 mm, so the hole never breaks through the end."
                             onChange={(v) => setBaseHole({ innerHoleDistance: v })}
                           />
                         )}
@@ -1299,7 +1355,14 @@ export function Inspector({
                           : solid
                               .map((s) =>
                                 `${s.tube}: solid end ${Number.isFinite(s.firstCut) ? s.firstCut.toFixed(1) : '—'} mm` +
-                                  (s.placed ? ' · hole placed' : s.skipped ? ' · does not fit, lengthen the solid end or move the hole' : ' · not selected'),
+                                  (s.placed
+                                    ? (() => {
+                                        const sb = baseHoleSetback(seg, s.tube);
+                                        return sb.raised
+                                          ? ` · hole centre raised to ${sb.used.toFixed(1)} mm (min. radius + 0.4 mm)`
+                                          : ` · hole centre ${sb.used.toFixed(1)} mm`;
+                                      })()
+                                    : s.skipped ? ' · does not fit, lengthen the solid end or move the hole' : ' · not selected'),
                               )
                               .join(' · ')}
                       </div>

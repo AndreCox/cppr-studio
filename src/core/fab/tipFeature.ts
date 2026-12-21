@@ -360,6 +360,18 @@ export interface ResolvedBaseHole {
  * not on this tube, or does not fit in the solid tube before the first cut (`firstCutZ`)
  * and within the tube length.
  */
+/**
+ * Hole centre distance from the proximal end that will actually be used: the setback asked
+ * for, raised if needed so the hole's edge stays 0.4 mm clear of the tube end.
+ */
+export function baseHoleSetback(cfg: SegmentConfig, tube: 'outer' | 'inner'): { requested: number; used: number; raised: boolean } {
+  const bh = cfg.baseHole;
+  const r = clamp(bh?.holeDiameter ?? 0, 0.3, 8) / 2;
+  const requested = tube === 'inner' ? (bh?.innerHoleDistance ?? bh?.holeDistance ?? 0) : (bh?.holeDistance ?? 0);
+  const used = Math.max(r + 0.4, requested);
+  return { requested, used, raised: used > requested + 1e-9 };
+}
+
 export function resolveBaseHole(
   cfg: SegmentConfig,
   tube: 'outer' | 'inner',
@@ -371,8 +383,7 @@ export function resolveBaseHole(
   if (bh.tubes !== 'both' && bh.tubes !== tube) return null;
   const holeDiameter = clamp(bh.holeDiameter, 0.3, 8);
   const r = holeDiameter / 2;
-  const setback = tube === 'inner' ? (bh.innerHoleDistance ?? bh.holeDistance) : bh.holeDistance;
-  const holeDistance = Math.max(r + 0.4, setback);
+  const holeDistance = baseHoleSetback(cfg, tube).used;
   const limit = Math.min(firstCutZ, tubeLength);
   if (holeDistance + r + 0.1 > limit) return null;
   return {
