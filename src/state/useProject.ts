@@ -51,7 +51,13 @@ export function normalizeProject(p: unknown): Project | null {
     ...PRINTED_DEMO(),
     ...raw,
     version: 1,
-    materials: Array.isArray(raw.materials) && raw.materials.length ? raw.materials : cloneMaterials(),
+    // A saved project keeps its own (possibly edited) materials; built-in presets added since it
+    // was saved are appended so they can be picked.
+    materials: (() => {
+      const saved = Array.isArray(raw.materials) ? raw.materials : [];
+      if (!saved.length) return cloneMaterials();
+      return [...saved, ...cloneMaterials().filter((m) => !saved.some((r: { id?: unknown }) => r?.id === m.id))];
+    })(),
     settings: { ...defaultSettings(), ...(raw.settings ?? {}) },
     segments: raw.segments.map((s) => {
       const tf = (s.tipFeature ?? {}) as Partial<TipFeatureConfig>;

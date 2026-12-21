@@ -103,6 +103,33 @@ export const MATERIALS: Material[] = [
     note: 'Brittle; only for desk-top demonstrations.',
   },
   {
+    id: 'resin_standard',
+    name: 'Standard resin (MSLA print)',
+    E: 1500,
+    nu: 0.38,
+    strainLimit: 0.015,
+    density: 1.15,
+    color: '#e8e4da',
+    note:
+      'Anycubic-type standard photopolymer: E 1.2–1.8 GPa, tensile strength 36–52 MPa. Brittle and notch-sensitive, ' +
+      'and it gets more brittle with over-curing and age, so the limit is about half the breaking strain. ' +
+      'Shape and fit prototypes only; use a tough resin for repeated flexing.',
+  },
+  {
+    id: 'resin_anycubic_white',
+    name: 'Anycubic Standard Resin V2 (white)',
+    E: 1300,
+    nu: 0.38,
+    strainLimit: 0.015,
+    density: 1.15,
+    color: '#f2f0ea',
+    note:
+      'Datasheet: Young\'s modulus 1.2–1.4 GPa, tensile strength 35–45 MPa, bending modulus 1.5–2.1 GPa ' +
+      '(the listing swaps the bending modulus and strength labels). The 1.5 % limit is about half the elastic limit: ' +
+      'the 25–30 % elongation at break is a single smooth-bar pull, not repeated notched bending. ' +
+      'Poisson ratio and density are typical photopolymer values. Shape and fit prototypes only.',
+  },
+  {
     id: 'tpu95',
     name: 'TPU 95A (3D print)',
     E: 50,
